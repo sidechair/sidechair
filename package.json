@@ -1,0 +1,19 @@
+{
+  "name": "chairside-suites-backend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Starter backend: card on file, automatic $25 overtime charge, text reminders, strikes and owner controls.",
+  "scripts": {
+    "test": "node --test",
+    "start": "node src/server.js",
+    "worker": "node src/worker.js",
+    "migrate": "psql \"$DATABASE_URL\" -f schema.sql"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "express": "^4.19.2",
+    "pg": "^8.11.3",
+    "stripe": "^16.0.0",
+    "twilio": "^5.0.0"
+  }
+}

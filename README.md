@@ -1,16 +1,57 @@
-## Hi there 👋
+# Side Chair backend (starter)
 
-<!--
-**sidechair/sidechair** is a ✨ _special_ ✨ repository because its `README.md` (this file) appears on your GitHub profile.
+Adds what the booking page cannot do alone: a saved card, payment of the rental fee at booking, the automatic $25 overtime charge, text reminders, strikes and a ban, and owner controls. The business rules come from the Side Chair backend spec.
 
-Here are some ideas to get you started:
+## What was tested and what was not
 
-- 🔭 I’m currently working on ...
-- 🌱 I’m currently learning ...
-- 👯 I’m looking to collaborate on ...
-- 🤔 I’m looking for help with ...
-- 💬 Ask me about ...
-- 📫 How to reach me: ...
-- 😄 Pronouns: ...
-- ⚡ Fun fact: ...
--->
+- `src/rules.js`, `src/overtime.js` and `src/clients.js` (against a fake Stripe) are covered by tests that need no packages. Run `node --test` (Node 20 or newer). They cover prices, New York time conversion, overlap, reminder schedule, overtime judging, the automatic charge, strikes and the ban, retry safety, declined cards, consent, the two ways to pay the rental fee, releasing unpaid holds, and the cancellation refund rule.
+- `src/store.pg.js`, `src/server.js` and `src/worker.js` were written but not run. The workspace they were written in had no network, so there was no way to install packages, reach a database, or call Stripe and Twilio. Expect to fix small things when you first run them. Read them as a starting point.
+
+## Set up
+
+1. Create a Postgres database and run `npm run migrate` (it runs `schema.sql`).
+2. `npm install`
+3. Copy `.env.example` to `.env` and fill it in. Use Stripe test keys first.
+4. Write `authenticate()` in `src/auth.js`. Until you do, every request fails on purpose.
+5. Start the API with `npm start` and the worker with `npm run worker`. They are separate processes.
+6. In Stripe, add a webhook to `/api/stripe/webhook` for `setup_intent.succeeded`, `payment_intent.succeeded`, `payment_intent.payment_failed` and `charge.dispute.created`.
+7. In Twilio, register your number for U.S. business texting (A2P 10DLC) before texting real people. This can take days to weeks, so start early.
+
+## How it behaves
+
+- Paying for a booking: a first booking, or a different card, opens Stripe's own checkout page (`POST /api/reservations` returns `status: 'checkout_required'` and a `checkoutUrl`). That page ALWAYS saves the card (`setup_future_usage: off_session`), and Stripe shows the professional a notice that the card will be saved. A returning professional can pay with the card on file (`payWith: 'saved'`, the default). The chairs are held for 15 minutes while payment finishes. Only Stripe's webhook marks the booking paid, never the professional returning to the page. A declined card or an expired hold releases the chairs and closes the checkout page, and a payment that lands after the hold ran out is refunded automatically.
+- Making sure the card is saved: when the payment succeeds, the webhook asks Stripe whether the card is attached to the customer who paid (`verifyCardSaved`) and records the answer in `parts.card_saved`. `true` puts the card on file for overtime. `false` means it did NOT save: the rental is still paid, but overtime cannot be charged, and `CARD NOT SAVED` is logged. Check `SELECT id FROM parts WHERE payment_status = 'paid' AND card_saved IS NOT TRUE` and follow up with that professional. Overtime is always charged to the card on file.
+- Only paid bookings can be checked out of, earn overtime or earn strikes.
+- Cancelling a paid booking (`POST /api/parts/:id/cancel`): at least 24 hours before it starts the professional gets a full refund, and inside 24 hours they get 50%. A shift that has started cannot be cancelled. The chairs are freed right away. The refund amount is decided once and saved, so if Stripe fails and the professional tries again, they get exactly that amount. Each shift added to a reservation is cancelled on its own. Professionals cancel for themselves. If one cannot, they email the owner, who cancels for them within 24 hours with `POST /api/owner/parts/:id/cancel`. The refund rule is the same, and the action is logged in `owner_actions`.
+- The worker checks every 30 seconds. At 15 minutes after a shift's end with no check-out, or on a late check-out, it charges $25 to the saved card, adds one strike, and sends the charged text.
+- First strike: charge and warning. Second strike: charge and the user's status becomes `banned`.
+- A declined card still adds the strike. The user's status becomes `payment_due` (or `banned` on the second strike) and they get a text.
+- Check-out times come from the server clock. The reminder, charge and strike steps are safe to run twice.
+- Double booking is blocked by the database itself, so two people booking at the same instant cannot both win.
+
+## Owner controls
+
+- `GET /api/owner/users` lists professionals with status and strike count.
+- `PUT /api/owner/users/:id/status` sets a professional to `active`, `banned` or `payment_due`. Send `{"status": "active", "resetStrikes": true}` to also clear their strikes. Every change is logged in `owner_actions`.
+- `POST /api/owner/parts/:id/reverse` refunds an overtime charge, clears its strike, and lifts a ban or hold that came from it.
+
+## Known gaps
+
+- Sign-in is not written (see step 4).
+- A user left in `payment_due` stays that way until the owner sets them back to `active`.
+- On the one night each year when clocks fall back, a 1 am shift end is ambiguous and resolves to one of the two 1 am hours.
+- No rate limiting, and no tests for the database layer or the HTTP routes.
+
+## Stripe webhook and URLs
+
+In Stripe, add a webhook endpoint at `https://YOUR-HOST/api/stripe/webhook` that sends `payment_intent.succeeded`, `payment_intent.payment_failed` and `charge.dispute.created`. Put its signing secret in `STRIPE_WEBHOOK_SECRET`. Set `APP_URL` to the address of the booking page, where professionals return after checkout. If you already have a database, add the two new columns: `ALTER TABLE parts ADD COLUMN checkout_session_id text, ADD COLUMN card_saved boolean;`
+
+## Sign-in, profiles and proof documents
+
+- Professionals sign in with a texted 6-digit code. No passwords. A new phone number also gives full name and email to make the account. Codes expire in 10 minutes, allow 5 tries, and a number can ask for at most 5 codes an hour (and not twice within 30 seconds). The code is stored scrambled; the sign-in cookie holds a random token and only its hash is stored.
+- `OWNER_PHONE` is the owner's number. Signing in with it turns on the owner screens and routes (`/api/owner/...`). No one else can get them.
+- Proof of insurance and cosmetology license are uploaded with `PUT /api/me/documents/insurance` (or `license`) as the raw file. PDF, JPG and PNG only, up to 6 MB, checked by the file's own contents. They are stored in the database. Only the owner and the person who uploaded them can download them.
+- Booking is refused until insurance (and the license, unless "braiding only" is on) is uploaded.
+- `GET /api/owner/overview` lists professionals, their documents and strikes, upcoming paid bookings, and flags any paid booking with a missing document or a card that did not save.
+- Every request that changes data must come from `APP_URL`, so other websites cannot use a signed-in browser.
+- Still to build: the booking page in `public/index.html` that talks to this API. The server already serves that folder.
