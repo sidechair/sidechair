@@ -36,10 +36,15 @@ CREATE TABLE suites (
   slug                text NOT NULL UNIQUE,
   name                text NOT NULL,
   description         text NOT NULL DEFAULT '',
+  -- A chair in a full salon, or in a private suite.
+  venue_type          text NOT NULL DEFAULT 'suite' CHECK (venue_type IN ('salon', 'suite')),
   address_line        text NOT NULL,
   city                text NOT NULL,
   state               text NOT NULL,
   zip                 text NOT NULL,
+  -- Found from the address when the suite is saved. Used only to search by distance; never shown.
+  latitude            double precision,
+  longitude           double precision,
   timezone            text NOT NULL DEFAULT 'America/New_York',
   contact_email       text NOT NULL,
   chair_count         int  NOT NULL CHECK (chair_count BETWEEN 1 AND 12),

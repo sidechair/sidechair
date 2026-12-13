@@ -83,6 +83,7 @@ function checkPrices(raw, slots, chairCount) {
 // Checks an owner's form and returns the cleaned values the database stores, or an error to show.
 function validateSuite(input) {
   const i = input || {};
+  const venueType = i.venueType === 'salon' ? 'salon' : 'suite';
   const name = text(i.name, 80);
   if (name.length < 2) return { error: 'Give your suite a name.' };
   const addressLine = text(i.addressLine, 120);
@@ -119,6 +120,7 @@ function validateSuite(input) {
   return {
     value: {
       name,
+      venueType,
       description: text(i.description, 1500),
       addressLine, city, state, zip, timezone, contactEmail,
       chairCount,
@@ -190,6 +192,9 @@ function fromRow(row) {
     ownerId: row.owner_id,
     slug: row.slug,
     name: row.name,
+    venueType: row.venue_type,
+    latitude: row.latitude,
+    longitude: row.longitude,
     description: row.description,
     addressLine: row.address_line,
     city: row.city,
@@ -218,11 +223,13 @@ function fromRow(row) {
 
 // What anyone browsing sees. The street address and the owner's Stripe details stay private
 // until a professional has a booking there.
-function publicView(suite, { photoIds = [], showAddress = false } = {}) {
+function publicView(suite, { photoIds = [], showAddress = false, distanceMiles = null } = {}) {
   return {
     id: suite.id,
     slug: suite.slug,
     name: suite.name,
+    venueType: suite.venueType || 'suite',
+    distanceMiles,
     description: suite.description,
     city: suite.city,
     state: suite.state,

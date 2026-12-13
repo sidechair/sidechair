@@ -8,6 +8,7 @@
 
 const suitesLib = require('./suites');
 const profileRules = require('./profile');
+const geo = require('./geo');
 
 const SUITE_SQL = `SELECT s.*, u.is_owner AS owner_is_admin, u.name AS owner_name
                      FROM suites s JOIN users u ON u.id = s.owner_id`;
@@ -36,21 +37,55 @@ const escapeLike = (value) => String(value).replace(/[\\%_]/g, (c) => `\\${c}`);
 
 // ---------- Public: anyone can browse ----------
 
-function registerPublicRoutes(app, { pool, wrap, isUuid }) {
-  // Live suites only. ?q= matches name, city or ZIP. ?state=TX narrows to one state.
+function registerPublicRoutes(app, { pool, wrap, isUuid, geocoder }) {
+  // Live suites only. Filters: ?q= (name, city or ZIP), ?state=TX, ?type=salon|suite.
+  // Near me: ?zip=33460 or ?lat=..&lng=.. with ?radius=25 (miles, 1 to 200, or "any"). Results are
+  // sorted nearest first and carry distanceMiles. Coordinates themselves are never sent out.
   app.get('/api/marketplace/suites', wrap(async (req, res) => {
     const q = String(req.query.q || '').trim().slice(0, 60);
     const state = String(req.query.state || '').trim().toUpperCase().slice(0, 2);
+    const type = ['salon', 'suite'].includes(req.query.type) ? req.query.type : null;
+
+    let origin = null;
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (req.query.lat !== undefined && req.query.lng !== undefined && geo.validPoint(lat, lng)) origin = { lat, lng };
+    else if (/^\d{5}$/.test(String(req.query.zip || '').trim())) {
+      origin = geocoder ? await geocoder.geocodeZip(String(req.query.zip).trim()) : null;
+      if (!origin) { res.status(503).json({ error: 'We could not look up that ZIP code right now. Try the city name, or try again in a moment.' }); return; }
+    }
+    const radiusRaw = String(req.query.radius || '25');
+    const radius = radiusRaw === 'any' ? null : Math.min(200, Math.max(1, Number(radiusRaw) || 25));
+
     const { rows } = await pool.query(
       `SELECT s.*, (SELECT array_agg(ph.id ORDER BY ph.position, ph.created_at) FROM suite_photos ph WHERE ph.suite_id = s.id) AS photo_ids
          FROM live_suites s
         WHERE ($1::text IS NULL OR s.name ILIKE $1 OR s.city ILIKE $1 OR s.zip LIKE $2)
           AND ($3::text IS NULL OR s.state = $3)
+          AND ($4::text IS NULL OR s.venue_type = $4)
         ORDER BY s.name
-        LIMIT 60`,
-      [q ? `%${escapeLike(q)}%` : null, q ? `${escapeLike(q)}%` : null, /^[A-Z]{2}$/.test(state) ? state : null],
+        LIMIT 500`,
+      [q ? `%${escapeLike(q)}%` : null, q ? `${escapeLike(q)}%` : null, /^[A-Z]{2}$/.test(state) ? state : null, type],
     );
-    res.json({ suites: rows.map((row) => suitesLib.publicView(suitesLib.fromRow(row), { photoIds: row.photo_ids || [] })) });
+
+    let list = rows.map((row) => {
+      const suite = suitesLib.fromRow(row);
+      let distance = null;
+      if (origin && suite.latitude != null && suite.longitude != null) distance = geo.haversineMiles(origin, { lat: suite.latitude, lng: suite.longitude });
+      return { row, suite, distance };
+    });
+    if (origin) {
+      // Suites we could not place on the map are left out of a distance search.
+      list = list.filter((x) => x.distance !== null && (radius === null || x.distance <= radius));
+      list.sort((a, b) => a.distance - b.distance);
+    }
+    res.json({
+      searchedNear: Boolean(origin),
+      suites: list.slice(0, 60).map((x) => suitesLib.publicView(x.suite, {
+        photoIds: x.row.photo_ids || [],
+        distanceMiles: x.distance === null ? null : Math.round(x.distance * 10) / 10,
+      })),
+    });
   }));
 
   app.get('/api/marketplace/suites/:key', wrap(async (req, res) => {
@@ -79,7 +114,14 @@ function registerPublicRoutes(app, { pool, wrap, isUuid }) {
 // ---------- Signed in: business owners and the platform admin ----------
 
 function registerPrivateRoutes(app, deps) {
-  const { pool, store, payments, wrap, isUuid, ensureCustomer, config, express } = deps;
+  const { pool, store, payments, wrap, isUuid, ensureCustomer, config, express, geocoder } = deps;
+
+  // Finds the suite's coordinates from its address so professionals can search by distance.
+  // Best effort: if the lookup fails the suite still saves, it just will not show up in distance search.
+  async function locate(suiteId, value) {
+    const point = geocoder ? await geocoder.geocodeAddress(value) : null;
+    await pool.query('UPDATE suites SET latitude = $2, longitude = $3 WHERE id = $1', [suiteId, point ? point.lat : null, point ? point.lng : null]);
+  }
   const subscriptionRequired = true;
 
   // Loads :suiteId and lets the suite's owner (or the platform admin) through. Everyone else gets
@@ -106,7 +148,7 @@ function registerPrivateRoutes(app, deps) {
 
   const columns = (v) => [v.name, v.description, v.addressLine, v.city, v.state, v.zip, v.timezone, v.contactEmail, v.chairCount,
     JSON.stringify(v.slots), JSON.stringify(v.prices), v.overtimeCents, v.graceMinutes, v.strikesToBan, v.fullRefundHours,
-    v.lateRefundPercent, v.requireInsurance, v.requireLicense, v.houseRules];
+    v.lateRefundPercent, v.requireInsurance, v.requireLicense, v.houseRules, v.venueType];
 
   // ----- Create and list -----
 
@@ -132,8 +174,8 @@ function registerPrivateRoutes(app, deps) {
         const { rows } = await pool.query(
           `INSERT INTO suites (owner_id, slug, name, description, address_line, city, state, zip, timezone, contact_email, chair_count,
                                slots, prices, overtime_cents, grace_minutes, strikes_to_ban, full_refund_hours, late_refund_percent,
-                               require_insurance, require_license, house_rules)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15, $16, $17, $18, $19, $20, $21)
+                               require_insurance, require_license, house_rules, venue_type)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15, $16, $17, $18, $19, $20, $21, $22)
            RETURNING id`,
           [req.user.id, slug, ...columns(value)],
         );
@@ -143,6 +185,7 @@ function registerPrivateRoutes(app, deps) {
       }
     }
     if (!created) { res.status(500).json({ error: 'Could not pick a web address for that suite. Try a different name.' }); return; }
+    await locate(created.id, value);
     await audit(req.user.id, created.id, 'create_suite', created.id);
     await audit(req.user.id, created.id, 'accept_owner_terms', 'v1');
     res.status(201).json({ suite: await ownerResponse(await loadSuite(pool, created.id)) });
@@ -175,10 +218,12 @@ function registerPrivateRoutes(app, deps) {
       `UPDATE suites SET name = $2, description = $3, address_line = $4, city = $5, state = $6, zip = $7, timezone = $8, contact_email = $9,
                          chair_count = $10, slots = $11::jsonb, prices = $12::jsonb, overtime_cents = $13, grace_minutes = $14,
                          strikes_to_ban = $15, full_refund_hours = $16, late_refund_percent = $17, require_insurance = $18,
-                         require_license = $19, house_rules = $20, updated_at = now()
+                         require_license = $19, house_rules = $20, venue_type = $21, updated_at = now()
         WHERE id = $1`,
       [req.suite.id, ...columns(value)],
     );
+    const s0 = req.suite;
+    if (s0.latitude == null || s0.addressLine !== value.addressLine || s0.city !== value.city || s0.state !== value.state || s0.zip !== value.zip) await locate(req.suite.id, value);
     await audit(req.user.id, req.suite.id, 'edit_suite', req.suite.id);
     // A different number of chairs can mean a different monthly fee. Move a running subscription to it.
     const newFee = suitesLib.subscriptionCents(value.chairCount);

@@ -15,6 +15,7 @@ const profileRules = require('./profile');
 const rules = require('./rules');
 const suitesLib = require('./suites');
 const marketplace = require('./marketplace');
+const { makeGeocoder } = require('./geo');
 const { makeStripePayments, makeTwilioSms } = require('./clients');
 
 const REQUIRED = ['DATABASE_URL', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'APP_URL', 'SESSION_SECRET', 'OWNER_PHONE', 'TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_FROM_NUMBER'];
@@ -208,7 +209,8 @@ app.post('/api/auth/logout', wrap(async (req, res) => {
   res.json({ signedOut: true });
 }));
 
-const deps = { pool, store, payments, wrap, isUuid, config, express, ensureCustomer: (userId) => ensureCustomer(userId) };
+const geocoder = makeGeocoder(fetch);
+const deps = { pool, store, payments, geocoder, wrap, isUuid, config, express, ensureCustomer: (userId) => ensureCustomer(userId) };
 marketplace.registerPublicRoutes(app, deps);
 
 app.use('/api', authenticate);

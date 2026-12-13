@@ -285,6 +285,11 @@ img { max-width: 100%; }
 .timeline b { color: var(--fg); }
 
 .mkq { min-width: min(260px, 100%); }
+.mkbar { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; margin: 10px 0; }
+.mkbar .fld { min-width: 0; }
+.mkbar .btn { width: auto; }
+.mkbar select, .mkbar input { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+.suitecard .dist { color: var(--muted); font-size: 0.85rem; }
 .suitegrid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
 .suitecard { text-align: left; display: grid; gap: 8px; padding: 0 0 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; font: inherit; color: var(--fg); cursor: pointer; }
 .suitecard:hover { border-color: var(--accent); }
@@ -345,7 +350,17 @@ img { max-width: 100%; }
   <div id="confirm" hidden></div>
 
   <section class="section" id="market" aria-labelledby="mkH">
-    <div class="row-between"><h2 id="mkH">Find a suite</h2><label class="fld mkq">Search<input type="search" id="mkQ" placeholder="City, ZIP or suite name" maxlength="60"></label></div>
+    <h2 id="mkH">Find a chair near you</h2>
+    <p class="note">Rent a chair in a salon or a private suite, by the day. Enter your ZIP code or use your location to see what is closest.</p>
+    <div class="mkbar">
+      <label class="fld">Near ZIP code<input type="text" id="mkZip" inputmode="numeric" maxlength="5" placeholder="33460" autocomplete="postal-code"></label>
+      <label class="fld">Within<select id="mkRadius"><option value="10">10 miles</option><option value="25" selected>25 miles</option><option value="50">50 miles</option><option value="100">100 miles</option><option value="any">Any distance</option></select></label>
+      <label class="fld">Type<select id="mkType"><option value="">Salons and suites</option><option value="salon">Salons</option><option value="suite">Private suites</option></select></label>
+      <label class="fld mkq">Name or city<input type="search" id="mkQ" placeholder="Search by name or city" maxlength="60"></label>
+      <button type="button" class="btn" id="mkSearch">Search</button>
+      <button type="button" class="btn ghost" id="mkNear">Use my location</button>
+    </div>
+    <p class="note" id="mkNote" role="status"></p>
     <div class="suitegrid" id="suiteGrid" aria-live="polite"></div>
   </section>
 
@@ -459,7 +474,8 @@ img { max-width: 100%; }
     <form class="suiteform" id="suiteForm" hidden autocomplete="off">
       <h3 id="sfTitle">List your suite</h3>
       <div class="fields">
-        <label class="fld">Suite or salon name<input type="text" id="sfName" maxlength="80"></label>
+        <label class="fld">Is this a salon or a private suite?<select id="sfType"><option value="suite">Private suite</option><option value="salon">Salon</option></select></label>
+        <label class="fld">Salon or suite name<input type="text" id="sfName" maxlength="80"></label>
         <label class="fld">About your suite<textarea id="sfDesc" rows="3" maxlength="1500" placeholder="What makes it a great place to work?"></textarea></label>
         <label class="fld">Street address<input type="text" id="sfAddr" maxlength="120"></label>
         <div class="two"><label class="fld">City<input type="text" id="sfCity" maxlength="60"></label><label class="fld">State<input type="text" id="sfState" maxlength="2" placeholder="FL"></label><label class="fld">ZIP<input type="text" id="sfZip" maxlength="10"></label></div>

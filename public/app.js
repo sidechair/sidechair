@@ -16,7 +16,7 @@
   var state = {
     me: null, suites: [], suite: null, mine: [], booked: [], date: null, optIdx: 0, chair: null, slot: null,
     agree: false, insure: false, calMonth: null, paying: false, pendingCancel: null, codeSent: false, needsProfile: false,
-    owned: [], ownSuiteId: null, owner: null, editingId: null, admin: [], q: ''
+    owned: [], ownSuiteId: null, owner: null, editingId: null, admin: [], q: '', near: null, nearNote: ''
   };
 
   function tz() { return state.suite ? state.suite.timezone : DEFAULT_TZ; }
@@ -129,15 +129,29 @@
     $('bookingLayout').hidden = browsing || !state.me;
     $('gallery').hidden = browsing || !(state.suite.photos && state.suite.photos.length);
     if (!browsing) return;
-    if (!state.suites.length) { $('suiteGrid').innerHTML = '<div class="empty">' + (state.q ? 'No suites match that search.' : 'No suites are listed yet. Own one? Sign in and list yours below.') + '</div>'; return; }
+    if (!state.suites.length) { $('suiteGrid').innerHTML = '<div class="empty">' + (state.near || state.q || $('mkType').value ? 'No salons or suites match that search. Try a wider distance.' : 'No salons or suites are listed yet.') + '</div>'; return; }
     $('suiteGrid').innerHTML = state.suites.map(function (s) {
-      var img = coverUrl(s);
+      var img = coverUrl(s), dist = s.distanceMiles == null ? '' : (s.distanceMiles < 1 ? 'Less than 1 mile away' : Math.round(s.distanceMiles) + ' miles away');
       return '<button type="button" class="suitecard" data-suite="' + esc(s.id) + '">' + (img ? '<img class="cover" alt="" loading="lazy" src="' + esc(img) + '">' : '<span class="cover"></span>') +
-        '<span class="body"><h3>' + esc(s.name) + '</h3><span class="meta">' + esc(s.city + ', ' + s.state) + ' &middot; ' + s.chairCount + (s.chairCount === 1 ? ' chair' : ' chairs') + '</span><span class="from">From ' + cents(s.fromCents) + '</span></span></button>';
+        '<span class="body"><h3>' + esc(s.name) + '</h3><span class="meta">' + (s.venueType === 'salon' ? 'Salon' : 'Private suite') + ' &middot; ' + esc(s.city + ', ' + s.state) + ' &middot; ' + s.chairCount + (s.chairCount === 1 ? ' chair' : ' chairs') + '</span>' + (dist ? '<span class="dist">' + dist + '</span>' : '') + '<span class="from">From ' + cents(s.fromCents) + '</span></span></button>';
     }).join('');
   }
+  function marketQuery() {
+    var p = [];
+    if (state.q) p.push('q=' + encodeURIComponent(state.q));
+    var type = $('mkType').value; if (type) p.push('type=' + type);
+    if (state.near) {
+      if (state.near.zip) p.push('zip=' + encodeURIComponent(state.near.zip)); else p.push('lat=' + state.near.lat, 'lng=' + state.near.lng);
+      p.push('radius=' + encodeURIComponent($('mkRadius').value));
+    }
+    return p.length ? '?' + p.join('&') : '';
+  }
   function loadMarket() {
-    return api('GET', '/api/marketplace/suites' + (state.q ? '?q=' + encodeURIComponent(state.q) : '')).then(function (j) { state.suites = j.suites; renderMarket(); }).catch(function (e) { toast(e.message); });
+    $('mkNote').textContent = '';
+    return api('GET', '/api/marketplace/suites' + marketQuery()).then(function (j) {
+      state.suites = j.suites; renderMarket();
+      if (j.searchedNear) $('mkNote').textContent = j.suites.length ? 'Closest first.' : '';
+    }).catch(function (e) { $('mkNote').textContent = e.message; });
   }
   function selectSuite(id) {
     return api('GET', '/api/marketplace/suites/' + encodeURIComponent(id)).then(function (j) {
@@ -514,7 +528,7 @@
     if (slots.shift && !prices.shift) throw new Error('Add prices for your full-day shifts.');
     if (slots.block && !prices.block) throw new Error('Add prices for your blocks.');
     return {
-      name: $('sfName').value, description: $('sfDesc').value, addressLine: $('sfAddr').value, city: $('sfCity').value, state: $('sfState').value, zip: $('sfZip').value,
+      venueType: $('sfType').value, name: $('sfName').value, description: $('sfDesc').value, addressLine: $('sfAddr').value, city: $('sfCity').value, state: $('sfState').value, zip: $('sfZip').value,
       timezone: $('sfTz').value, contactEmail: $('sfEmail').value, chairCount: Number($('sfChairs').value), slots: slots, prices: prices, houseRules: $('sfRules').value,
       policy: { overtimeCents: Math.round(Number($('sfOtFee').value) * 100), graceMinutes: Number($('sfGrace').value), strikesToBan: Number($('sfStrikes').value), fullRefundHours: Number($('sfFullHrs').value), lateRefundPercent: Number($('sfLatePct').value), requireInsurance: $('sfReqIns').checked, requireLicense: $('sfReqLic').checked },
       agreeToOwnerTerms: $('sfTerms').checked
@@ -527,7 +541,7 @@
     var s = id ? ownedById(id) : null, f = $('suiteForm'); f.hidden = false;
     $('sfTitle').textContent = s ? 'Edit ' + s.name : 'List your suite';
     $('sfTermsRow').hidden = !!s;
-    $('sfName').value = s ? s.name : ''; $('sfDesc').value = s ? s.description : ''; $('sfAddr').value = s ? s.addressLine : ''; $('sfCity').value = s ? s.city : ''; $('sfState').value = s ? s.state : ''; $('sfZip').value = s ? s.zip : '';
+    $('sfType').value = s ? s.venueType : 'suite'; $('sfName').value = s ? s.name : ''; $('sfDesc').value = s ? s.description : ''; $('sfAddr').value = s ? s.addressLine : ''; $('sfCity').value = s ? s.city : ''; $('sfState').value = s ? s.state : ''; $('sfZip').value = s ? s.zip : '';
     $('sfTz').value = s ? s.timezone : 'America/New_York'; $('sfEmail').value = s ? s.contactEmail : (state.me && state.me.email) || ''; $('sfChairs').value = s ? s.chairCount : 2;
     $('sfShiftTimes').value = s ? listSlots(s.slots.shift) : '8-16, 17-25'; $('sfShiftPrices').value = s ? listPrices(s.prices.shift) : '1:80, 2:100';
     $('sfBlockTimes').value = s ? listSlots(s.slots.block) : ''; $('sfBlockPrices').value = s ? listPrices(s.prices.block) : '';
@@ -647,6 +661,21 @@
     wireAuth(); wireAccount(); wireMine(); wireOwned(); wireOwner(); wireAdmin();
     var searchTimer;
     $('mkQ').addEventListener('input', function () { var v = this.value; clearTimeout(searchTimer); searchTimer = setTimeout(function () { state.q = v.trim(); loadMarket(); }, 300); });
+    function searchByZip() {
+      var z = $('mkZip').value.trim();
+      if (z && !/^\d{5}$/.test(z)) { $('mkNote').textContent = 'Enter a 5-digit ZIP code.'; return; }
+      state.near = z ? { zip: z } : null; loadMarket();
+    }
+    $('mkSearch').addEventListener('click', searchByZip);
+    $('mkZip').addEventListener('keydown', function (e) { if (e.key === 'Enter') searchByZip(); });
+    ['mkRadius', 'mkType'].forEach(function (id) { $(id).addEventListener('change', loadMarket); });
+    $('mkNear').addEventListener('click', function () {
+      if (!navigator.geolocation) { $('mkNote').textContent = 'Your browser cannot share your location. Enter your ZIP code instead.'; return; }
+      $('mkNote').textContent = 'Finding your location...';
+      navigator.geolocation.getCurrentPosition(function (pos) {
+        $('mkZip').value = ''; state.near = { lat: pos.coords.latitude, lng: pos.coords.longitude }; loadMarket();
+      }, function () { $('mkNote').textContent = 'We could not get your location. Enter your ZIP code instead.'; }, { timeout: 10000 });
+    });
     $('suiteGrid').addEventListener('click', function (e) { var b = e.target.closest('[data-suite]'); if (b) selectSuite(b.dataset.suite); });
     $('backToMarket').addEventListener('click', leaveSuite);
     $('calPrev').addEventListener('click', function () { var r = monthRange(state.calMonth), d = new Date(Date.UTC(r.y, r.m - 2, 1)); state.calMonth = d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1); loadAvailability(); renderCal(); });
