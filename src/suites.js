@@ -154,6 +154,7 @@ function launchChecklist(suite, { photoCount = 0, subscriptionRequired = true } 
   if (!suite.payoutsEnabled) items.push('Connect your bank account with Stripe so you can be paid.');
   if (subscriptionRequired && !suite.comped && !['active', 'trialing'].includes(suite.subscriptionStatus)) items.push('Start your monthly Side Chair subscription.');
   if (photoCount < 1) items.push('Add at least one photo of your suite.');
+  if (suite.latitude === null || suite.longitude === null) items.push('We could not find your address on the map. Check the street, city and ZIP code and save again, so professionals nearby can find you.');
   return items;
 }
 

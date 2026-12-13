@@ -120,3 +120,10 @@ test('business owners pay by chair count: up to 4 is $19.99, up to 8 is $35, mor
   assert.deepEqual([5, 8].map(cents), [3500, 3500]);
   assert.deepEqual([9, 10, 12].map(cents), [4000, 4000, 4000]);
 });
+
+test('a suite whose address could not be placed on the map is not ready to go live', () => {
+  const todo = suites.launchChecklist({ payoutsEnabled: true, subscriptionStatus: 'active', latitude: null, longitude: null }, { photoCount: 1 });
+  assert.equal(todo.length, 1);
+  assert.match(todo[0], /address/);
+  assert.deepEqual(suites.launchChecklist({ payoutsEnabled: true, subscriptionStatus: 'active', latitude: 26.6, longitude: -80 }, { photoCount: 1 }), []);
+});
