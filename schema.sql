@@ -16,9 +16,9 @@ CREATE TABLE users (
   stripe_customer_id text UNIQUE,
   payment_method_id  text,
   -- Platform-wide standing. Only the platform admin changes it (a ban here blocks every suite).
-  -- Each suite owner bans or holds people at their own suite through suite_members.
+  -- Each business owner bans or holds people at their own suite through suite_members.
   status             text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned', 'payment_due')),
-  -- true only for the platform admin (the phone in OWNER_PHONE). Suite owners are found through suites.owner_id.
+  -- true only for the platform admin (the phone in OWNER_PHONE). Business owners are found through suites.owner_id.
   is_owner           boolean NOT NULL DEFAULT false,
   -- Chosen at sign-up. Professionals rent chairs and are free. Owners list suites and pay Side Chair a monthly fee.
   account_type       text NOT NULL DEFAULT 'professional' CHECK (account_type IN ('professional', 'owner')),
@@ -182,7 +182,7 @@ CREATE TABLE reminder_jobs (
 );
 CREATE INDEX reminder_jobs_due_idx ON reminder_jobs (status, run_at);
 
--- Audit trail for everything a suite owner or the platform admin does by hand.
+-- Audit trail for everything a business owner or the platform admin does by hand.
 CREATE TABLE owner_actions (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   owner_id   uuid NOT NULL REFERENCES users (id),

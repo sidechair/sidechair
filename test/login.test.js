@@ -148,7 +148,7 @@ test('cookies are read back, set safely, and other websites are refused', () => 
   assert.equal(login.sameOrigin(undefined, 'https://app.example.com'), false);
 });
 
-test('a new account must say whether it is a professional or a suite owner', async () => {
+test('a new account must say whether it is a professional or a business owner', async () => {
   const store = fakeStore();
   const now = new Date('2026-12-13T12:00:00Z');
   await login.issueCode({ store, sms: store.sms, phone: '561-555-0777', secret: SECRET, now, random: () => 123456 });

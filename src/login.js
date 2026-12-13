@@ -87,7 +87,7 @@ async function verifyCode({ store, phone, code, name, email, accountType, secret
   if (!user) {
     const account = validateNewAccount({ name, email });
     if (!account.error && !isOwner && !['professional', 'owner'].includes(accountType)) {
-      return { ok: false, status: 409, needsProfile: true, error: 'Choose whether you are a professional renting a chair or a suite owner.' };
+      return { ok: false, status: 409, needsProfile: true, error: 'Choose whether you are a professional renting a chair or a business owner.' };
     }
     if (account.error) return { ok: false, status: 409, needsProfile: true, error: account.error };
     // Uses up the code first, so two quick requests can never create two accounts.

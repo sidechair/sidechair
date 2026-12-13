@@ -152,7 +152,7 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), wrap(
     case 'charge.dispute.created':
       console.warn('Dispute opened on charge', event.data.object.id); // TODO: alert the owner
       break;
-    // A suite owner finished (or changed) their Stripe onboarding: can they be paid yet?
+    // A business owner finished (or changed) their Stripe onboarding: can they be paid yet?
     case 'account.updated': {
       const account = event.data.object;
       const ready = Boolean(account.details_submitted && account.payouts_enabled && account.capabilities && account.capabilities.transfers === 'active');
@@ -258,7 +258,7 @@ app.get('/api/documents/:userId/:kind', wrap(async (req, res) => {
   const { userId, kind } = req.params;
   if (!isUuid(userId) || !profileRules.DOC_KINDS.includes(kind)) { res.status(404).json({ error: 'Not found.' }); return; }
   if (!req.user.isOwner && req.user.id !== userId) {
-    // A suite owner may open the documents of professionals who have booked at their suite.
+    // A business owner may open the documents of professionals who have booked at their suite.
     const { rowCount } = await pool.query(
       `SELECT 1 FROM reservations r JOIN suites s ON s.id = r.suite_id WHERE r.user_id = $1 AND s.owner_id = $2 LIMIT 1`,
       [userId, req.user.id],
@@ -356,7 +356,7 @@ app.get('/api/reservations/mine', wrap(async (req, res) => {
 }));
 
 // Book a shift or block at one suite and pay for it. Money goes to Side Chair's Stripe and is sent on
-// to the suite owner. The chairs are held while payment finishes. Adding another shift on the same
+// to the business owner. The chairs are held while payment finishes. Adding another shift on the same
 // day at the same suite is the same call. payWith is 'saved' (the card on file, the default) or 'new'
 // (Stripe's checkout page, which always saves the card for overtime).
 app.post('/api/reservations', wrap(async (req, res) => {
@@ -505,9 +505,9 @@ app.post('/api/parts/:id/checkout', wrap(async (req, res) => {
 // Cancel a booking under the terms it was booked with (each suite sets its own: by default a full
 // refund 24+ hours ahead and 50% inside 24 hours). A shift that has started cannot be cancelled. The
 // refund amount is decided once and saved, so a retry after a failed refund pays out exactly the
-// same amount. The refund also comes back out of the suite owner's payout.
+// same amount. The refund also comes back out of the business owner's payout.
 //   userId:    the professional cancelling their own booking
-//   managerId: a suite owner (or the admin) cancelling for someone, limited to suiteId
+//   managerId: a business owner (or the admin) cancelling for someone, limited to suiteId
 async function cancelPart(req, res, { userId = null, managerId = null, suiteId = null }) {
   if (!isUuid(req.params.id)) { res.status(404).json({ error: 'Not found.' }); return; }
 
@@ -571,7 +571,7 @@ async function cancelPart(req, res, { userId = null, managerId = null, suiteId =
 // The professional cancels their own booking.
 app.post('/api/parts/:id/cancel', wrap((req, res) => cancelPart(req, res, { userId: req.user.id })));
 
-// A suite owner cancels for a professional who cannot (they email the owner first). Same refund
+// A business owner cancels for a professional who cannot (they email the owner first). Same refund
 // terms as when the professional cancels. Only bookings at this owner's suite.
 marketplace.registerPrivateRoutes(app, deps);
 app.post('/api/suites/:suiteId/parts/:id/cancel', wrap(async (req, res) => {

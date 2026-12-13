@@ -142,7 +142,7 @@ function makeStripePayments(stripe) {
       return { id: refund.id };
     },
 
-    // ---------- Suite owners: payouts (Stripe Connect Express) ----------
+    // ---------- Business owners: payouts (Stripe Connect Express) ----------
 
     // One connected account per suite. The same suite always gets the same one.
     async createConnectAccount({ suiteId, email, name }) {
@@ -173,7 +173,7 @@ function makeStripePayments(stripe) {
       return { payoutsEnabled: Boolean(account.details_submitted && account.payouts_enabled && transfers), detailsSubmitted: Boolean(account.details_submitted) };
     },
 
-    // ---------- Suite owners: the monthly Side Chair subscription ----------
+    // ---------- Business owners: the monthly Side Chair subscription ----------
 
     async createSubscriptionCheckout({ suiteId, customerId, priceId, amountCents, trialDays, successUrl, cancelUrl }) {
       const item = priceId

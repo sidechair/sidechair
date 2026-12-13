@@ -114,7 +114,7 @@ test('photos are checked by their first bytes', () => {
   assert.equal(suites.sniffImage(Buffer.from('GIF89a......')), null);
 });
 
-test('suite owners pay by chair count: up to 4 is $19.99, up to 8 is $35, more is $40', () => {
+test('business owners pay by chair count: up to 4 is $19.99, up to 8 is $35, more is $40', () => {
   const cents = (n) => suites.subscriptionCents(n);
   assert.deepEqual([1, 4].map(cents), [1999, 1999]);
   assert.deepEqual([5, 8].map(cents), [3500, 3500]);

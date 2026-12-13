@@ -1,8 +1,8 @@
 'use strict';
 
-// The marketplace routes: browsing suites (public), and everything a suite owner does to list
+// The marketplace routes: browsing suites (public), and everything a business owner does to list
 // and run a suite (signed in). Money rules in one place:
-//   * Professionals pay Side Chair, and the money is sent on to the suite owner's Stripe account.
+//   * Professionals pay Side Chair, and the money is sent on to the business owner's Stripe account.
 //   * The owner pays Side Chair a monthly subscription. There is no cut of each booking.
 //   * A suite is bookable only while it is published, paid out-ready and subscribed (suites.js).
 
@@ -76,7 +76,7 @@ function registerPublicRoutes(app, { pool, wrap, isUuid }) {
   }));
 }
 
-// ---------- Signed in: suite owners and the platform admin ----------
+// ---------- Signed in: business owners and the platform admin ----------
 
 function registerPrivateRoutes(app, deps) {
   const { pool, store, payments, wrap, isUuid, ensureCustomer, config, express } = deps;
@@ -112,11 +112,11 @@ function registerPrivateRoutes(app, deps) {
 
   app.post('/api/suites', wrap(async (req, res) => {
     const body = req.body || {};
-    if (body.agreeToOwnerTerms !== true) { res.status(400).json({ error: 'Agree to the suite owner terms to list your suite.' }); return; }
+    if (body.agreeToOwnerTerms !== true) { res.status(400).json({ error: 'Agree to the business owner terms to list your suite.' }); return; }
     if (req.user.status !== 'active') { res.status(403).json({ error: 'Your account cannot list a suite right now.' }); return; }
-    // Only suite owner accounts (and the platform admin) can list. Professional accounts rent chairs.
+    // Only business owner accounts (and the platform admin) can list. Professional accounts rent chairs.
     if (req.user.accountType !== 'owner' && !req.user.isOwner) {
-      res.status(403).json({ error: 'Only suite owner accounts can list a suite. Professional accounts are for renting chairs.' });
+      res.status(403).json({ error: 'Only business owner accounts can list a suite. Professional accounts are for renting chairs.' });
       return;
     }
     const { value, error } = suitesLib.validateSuite(body);
@@ -431,7 +431,7 @@ function registerPrivateRoutes(app, deps) {
     res.json({ updated: true });
   }));
 
-  // A platform-wide hold or ban. It blocks every suite. Suite owners cannot do this.
+  // A platform-wide hold or ban. It blocks every suite. Business owners cannot do this.
   app.put('/api/admin/users/:id/status', adminOnly, wrap(async (req, res) => {
     const { status } = req.body || {};
     if (!['active', 'banned', 'payment_due'].includes(status)) { res.status(400).json({ error: 'Status must be active, banned or payment_due.' }); return; }

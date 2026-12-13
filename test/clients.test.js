@@ -155,7 +155,7 @@ test('a card counts as saved only when it is attached to the same customer who p
   assert.deepEqual(await makeStripePayments(noMethod).verifyCardSaved('pi_1'), { saved: false, reason: 'no_payment_method' });
 });
 
-// ---------- Marketplace: payouts to suite owners and the monthly subscription ----------
+// ---------- Marketplace: payouts to business owners and the monthly subscription ----------
 
 function recorder(returns = {}) {
   const calls = [];
@@ -171,7 +171,7 @@ function recorder(returns = {}) {
   };
 }
 
-test('rent checkout is paid out to the suite owner when the suite has a connected account', async () => {
+test('rent checkout is paid out to the business owner when the suite has a connected account', async () => {
   const stripe = recorder();
   await makeStripePayments(stripe).createCheckoutSession({ amountCents: 8000, customerId: 'cus_1', partId: 'p1', description: 'x', successUrl: 's', cancelUrl: 'c', destinationAccountId: 'acct_77' });
   const params = stripe.calls[0].args[0];

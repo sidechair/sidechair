@@ -138,7 +138,7 @@ function isBookable(suite) {
 }
 
 // What is still missing before a suite can go live, in plain words, for the owner's checklist.
-// What a suite owner pays Side Chair each month, by number of chairs. Professionals are free.
+// What a business owner pays Side Chair each month, by number of chairs. Professionals are free.
 // 1-4 chairs $19.99, 5-8 chairs $35, 9 or more chairs $40.
 function subscriptionCents(chairCount) {
   const n = Number(chairCount);

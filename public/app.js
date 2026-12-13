@@ -386,7 +386,7 @@
         api('GET', '/api/reservations/mine').then(function (j) {
           state.mine = j.parts; var part = j.parts.filter(function (p) { return p.id === paid; })[0];
           if (part && part.payment_status === 'paid') { showConfirm(part); renderMine(); resolve(); return; }
-          if (++tries > 30) { $('confirm').innerHTML = '<div class="confirmcard"><h3>We have not received your payment yet</h3><p>If you were charged, your booking will appear under Your reservations within a minute. If it does not, email the suite owner.</p></div>'; resolve(); return; }
+          if (++tries > 30) { $('confirm').innerHTML = '<div class="confirmcard"><h3>We have not received your payment yet</h3><p>If you were charged, your booking will appear under Your reservations within a minute. If it does not, email the business owner.</p></div>'; resolve(); return; }
           setTimeout(poll, 2000);
         }).catch(function () { if (++tries > 30) resolve(); else setTimeout(poll, 2000); });
       })();
@@ -450,7 +450,7 @@
     });
   }
 
-  // ---- Suite owners: listing and running a suite ----
+  // ---- Business owners: listing and running a suite ----
   function ownedById(id) { return state.owned.filter(function (s) { return s.id === id; })[0]; }
   function statusBadge(s) {
     if (s.bookable) return '<span class="badge live">Live</span>';
