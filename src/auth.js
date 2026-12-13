@@ -15,7 +15,7 @@ function makeAuthenticate(store) {
         res.status(401).json({ error: 'Sign in required.' });
         return;
       }
-      req.user = { id: user.id, isOwner: user.isOwner, status: user.status };
+      req.user = { id: user.id, isOwner: user.isOwner, accountType: user.accountType, status: user.status };
       next();
     } catch (err) {
       next(err);

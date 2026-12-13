@@ -138,6 +138,15 @@ function isBookable(suite) {
 }
 
 // What is still missing before a suite can go live, in plain words, for the owner's checklist.
+// What a suite owner pays Side Chair each month, by number of chairs. Professionals are free.
+// 1-4 chairs $19.99, 5-8 chairs $35, 9 or more chairs $40.
+function subscriptionCents(chairCount) {
+  const n = Number(chairCount);
+  if (n <= 4) return 1999;
+  if (n <= 8) return 3500;
+  return 4000;
+}
+
 function launchChecklist(suite, { photoCount = 0, subscriptionRequired = true } = {}) {
   const items = [];
   if (!suite.payoutsEnabled) items.push('Connect your bank account with Stripe so you can be paid.');
@@ -250,6 +259,7 @@ function ownerView(suite, { photoIds = [], subscriptionRequired = true } = {}) {
     hasStripeAccount: Boolean(suite.stripeAccountId),
     subscriptionStatus: suite.subscriptionStatus,
     subscriptionRequired,
+    monthlyFeeCents: subscriptionCents(suite.chairCount),
     comped: suite.comped,
     bookable: isBookable(suite),
     checklist: launchChecklist(suite, { photoCount: photoIds.length, subscriptionRequired }),
@@ -265,5 +275,5 @@ function sniffImage(buf) {
 
 module.exports = {
   MAX_CHAIRS, MAX_PHOTOS, MAX_PHOTO_BYTES, KINDS, DEFAULT_SLOTS, DEFAULT_PRICES, DEFAULT_POLICY,
-  slugify, validateSuite, isBookable, launchChecklist, priceFor, rentalOptions, termsFor, fromRow, publicView, ownerView, sniffImage,
+  slugify, subscriptionCents, validateSuite, isBookable, launchChecklist, priceFor, rentalOptions, termsFor, fromRow, publicView, ownerView, sniffImage,
 };

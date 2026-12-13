@@ -330,6 +330,10 @@ img { max-width: 100%; }
         <div class="fields" id="newBox" hidden>
           <label class="fld">Full name (new accounts)<input type="text" id="aName" autocomplete="name" maxlength="80"></label>
           <label class="fld">Email (new accounts)<input type="email" id="aEmail" autocomplete="email" maxlength="120"></label>
+          <fieldset class="fld" id="aTypeBox"><legend>I am a...</legend>
+            <label class="agree"><input type="radio" name="aType" value="professional"><span><b>Professional.</b> I rent a chair. Free.</span></label>
+            <label class="agree"><input type="radio" name="aType" value="owner"><span><b>Suite owner.</b> I list my salon or suite. Monthly fee: $19.99 for up to 4 chairs, $35 for 5 to 8 chairs, $40 for 9 or more.</span></label>
+          </fieldset>
         </div>
         <button type="button" class="btn" id="verify">Sign in</button>
       </div>
@@ -450,7 +454,7 @@ img { max-width: 100%; }
 
   <section class="section" id="ownerSec" aria-labelledby="osH" hidden>
     <div class="row-between"><h2 id="osH">Your suites</h2><button type="button" class="btn" id="newSuite">List a suite</button></div>
-    <p class="note">Own a salon or suite? List it here. Professionals book and pay on Side Chair, and your rent is paid out to your bank through Stripe. You pay a flat monthly fee for your listing, with no cut of each booking.</p>
+    <p class="note">Professionals book and pay on Side Chair, and the rent is paid out to your bank through Stripe. You pay a flat monthly fee for each suite, based on its chairs, with no cut of each booking: <b>$19.99</b> for up to 4 chairs, <b>$35</b> for 5 to 8 chairs, <b>$40</b> for 9 or more. Professionals never pay Side Chair a fee.</p>
     <div class="blist" id="ownedList"></div>
     <form class="suiteform" id="suiteForm" hidden autocomplete="off">
       <h3 id="sfTitle">List your suite</h3>

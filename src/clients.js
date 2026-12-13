@@ -194,6 +194,20 @@ function makeStripePayments(stripe) {
       return { id: session.id, url: session.url };
     },
 
+    // When an owner changes the number of chairs and lands in a different price tier, the running
+    // subscription is moved to the new monthly amount (the difference is prorated by Stripe).
+    async updateSubscriptionAmount({ subscriptionId, amountCents }) {
+      const sub = await stripe.subscriptions.retrieve(subscriptionId);
+      const item = sub.items.data[0];
+      const productId = typeof item.price.product === 'string' ? item.price.product : item.price.product.id;
+      if (item.price.unit_amount === amountCents) return { changed: false };
+      await stripe.subscriptions.update(subscriptionId, {
+        items: [{ id: item.id, price_data: { currency: 'usd', unit_amount: amountCents, recurring: { interval: 'month' }, product: productId } }],
+        proration_behavior: 'create_prorations',
+      });
+      return { changed: true };
+    },
+
     // Where an owner updates their card, sees invoices or cancels.
     async createBillingPortal({ customerId, returnUrl }) {
       const session = await stripe.billingPortal.sessions.create({ customer: customerId, return_url: returnUrl });

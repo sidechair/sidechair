@@ -21,7 +21,7 @@ function fakeStore() {
     async bumpAttempts(id) { s.codes.find((c) => c.id === id).attempts += 1; },
     async consumeCode(id) { const c = s.codes.find((x) => x.id === id); if (c.consumed) return false; c.consumed = true; return true; },
     async findUserByPhone(phone) { return s.users.find((u) => u.phone === phone) || null; },
-    async createUser(u) { const user = { id: `u${s.nextId++}`, status: 'active', ...u }; s.users.push(user); return user; },
+    async createUser(u) { const user = { id: `u${s.nextId++}`, status: 'active', ...u, accountType: u.isOwner || u.accountType === 'owner' ? 'owner' : 'professional' }; s.users.push(user); return user; },
     async setOwner(id, v) { s.users.find((u) => u.id === id).isOwner = v; },
     async createSession(x) { s.sessions.push(x); },
   });
@@ -46,7 +46,7 @@ test('a new person signs in with the texted code, and the code is only stored sc
   assert.match(store.texts[0].body, /123456/);
   assert.ok(!JSON.stringify(store.codes).includes('123456'));
 
-  const result = await login.verifyCode({ store, phone: '561-555-0123', code: '123456', name: 'Jada Brown', email: 'Jada@Example.com', secret: SECRET, ownerPhone: OWNER, now, newToken: () => 'tok1' });
+  const result = await login.verifyCode({ store, phone: '561-555-0123', code: '123456', name: 'Jada Brown', accountType: 'professional', email: 'Jada@Example.com', secret: SECRET, ownerPhone: OWNER, now, newToken: () => 'tok1' });
   assert.equal(result.ok, true);
   assert.equal(result.user.name, 'Jada Brown');
   assert.equal(result.user.email, 'jada@example.com');
@@ -63,7 +63,7 @@ test('a new number without name and email is asked for them, and the code is not
   assert.equal(first.ok, false);
   assert.equal(first.needsProfile, true);
   assert.equal(store.users.length, 0);
-  const second = await login.verifyCode({ store, phone: '5615550123', code: '111111', name: 'Jada Brown', email: 'jada@example.com', secret: SECRET, ownerPhone: OWNER, now });
+  const second = await login.verifyCode({ store, phone: '5615550123', code: '111111', name: 'Jada Brown', accountType: 'professional', email: 'jada@example.com', secret: SECRET, ownerPhone: OWNER, now });
   assert.equal(second.ok, true);
   assert.equal(store.users.length, 1);
 });
@@ -73,10 +73,10 @@ test('a wrong code fails and is counted, five wrong tries lock it, and the right
   const now = new Date('2026-12-05T15:00:00Z');
   await login.issueCode({ store, sms: store.sms, phone: '5615550123', secret: SECRET, now, random: () => 222222 });
   for (let i = 0; i < login.MAX_ATTEMPTS; i += 1) {
-    const bad = await login.verifyCode({ store, phone: '5615550123', code: '000000', name: 'Jada Brown', email: 'j@e.com', secret: SECRET, ownerPhone: OWNER, now });
+    const bad = await login.verifyCode({ store, phone: '5615550123', code: '000000', name: 'Jada Brown', accountType: 'professional', email: 'j@e.com', secret: SECRET, ownerPhone: OWNER, now });
     assert.equal(bad.ok, false);
   }
-  const locked = await login.verifyCode({ store, phone: '5615550123', code: '222222', name: 'Jada Brown', email: 'j@e.com', secret: SECRET, ownerPhone: OWNER, now });
+  const locked = await login.verifyCode({ store, phone: '5615550123', code: '222222', name: 'Jada Brown', accountType: 'professional', email: 'j@e.com', secret: SECRET, ownerPhone: OWNER, now });
   assert.equal(locked.ok, false);
   assert.equal(locked.status, 429);
   assert.equal(store.users.length, 0);
@@ -87,12 +87,12 @@ test('an expired code, a used code and a code for another number all fail', asyn
   const now = new Date('2026-12-05T15:00:00Z');
   await login.issueCode({ store, sms: store.sms, phone: '5615550123', secret: SECRET, now, random: () => 333333 });
   const late = new Date(now.getTime() + login.CODE_TTL_MS + 1000);
-  assert.equal((await login.verifyCode({ store, phone: '5615550123', code: '333333', name: 'Jada Brown', email: 'j@e.com', secret: SECRET, ownerPhone: OWNER, now: late })).ok, false);
+  assert.equal((await login.verifyCode({ store, phone: '5615550123', code: '333333', name: 'Jada Brown', accountType: 'professional', email: 'j@e.com', secret: SECRET, ownerPhone: OWNER, now: late })).ok, false);
 
-  const other = await login.verifyCode({ store, phone: '5615550999', code: '333333', name: 'Sam Lee', email: 's@e.com', secret: SECRET, ownerPhone: OWNER, now });
+  const other = await login.verifyCode({ store, phone: '5615550999', code: '333333', name: 'Sam Lee', accountType: 'professional', email: 's@e.com', secret: SECRET, ownerPhone: OWNER, now });
   assert.equal(other.ok, false);
 
-  const ok = await login.verifyCode({ store, phone: '5615550123', code: '333333', name: 'Jada Brown', email: 'j@e.com', secret: SECRET, ownerPhone: OWNER, now });
+  const ok = await login.verifyCode({ store, phone: '5615550123', code: '333333', name: 'Jada Brown', accountType: 'professional', email: 'j@e.com', secret: SECRET, ownerPhone: OWNER, now });
   assert.equal(ok.ok, true);
   const again = await login.verifyCode({ store, phone: '5615550123', code: '333333', secret: SECRET, ownerPhone: OWNER, now });
   assert.equal(again.ok, false);
@@ -119,7 +119,7 @@ test('the owner phone number makes the owner account, and an existing account is
   const store = fakeStore();
   const now = new Date('2026-12-05T15:00:00Z');
   await login.issueCode({ store, sms: store.sms, phone: OWNER, secret: SECRET, now, random: () => 444444 });
-  const made = await login.verifyCode({ store, phone: OWNER, code: '444444', name: 'Chanti Owner', email: 'c@e.com', secret: SECRET, ownerPhone: OWNER, now });
+  const made = await login.verifyCode({ store, phone: OWNER, code: '444444', name: 'Chanti Owner', accountType: 'professional', email: 'c@e.com', secret: SECRET, ownerPhone: OWNER, now });
   assert.equal(made.user.isOwner, true);
 
   const store2 = fakeStore();
@@ -146,4 +146,17 @@ test('cookies are read back, set safely, and other websites are refused', () => 
   assert.equal(login.sameOrigin('https://app.example.com', 'https://app.example.com/'), true);
   assert.equal(login.sameOrigin('https://evil.example.net', 'https://app.example.com'), false);
   assert.equal(login.sameOrigin(undefined, 'https://app.example.com'), false);
+});
+
+test('a new account must say whether it is a professional or a suite owner', async () => {
+  const store = fakeStore();
+  const now = new Date('2026-12-13T12:00:00Z');
+  await login.issueCode({ store, sms: store.sms, phone: '561-555-0777', secret: SECRET, now, random: () => 123456 });
+  const base = { store, phone: '561-555-0777', code: '123456', name: 'Pat Owner', email: 'p@e.com', secret: SECRET, ownerPhone: OWNER, now };
+  const none = await login.verifyCode(base);
+  assert.equal(none.ok, false);
+  assert.equal(none.needsProfile, true);
+  const owner = await login.verifyCode({ ...base, accountType: 'owner' });
+  assert.equal(owner.ok, true);
+  assert.equal(owner.user.accountType, 'owner');
 });

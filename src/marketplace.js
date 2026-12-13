@@ -80,7 +80,7 @@ function registerPublicRoutes(app, { pool, wrap, isUuid }) {
 
 function registerPrivateRoutes(app, deps) {
   const { pool, store, payments, wrap, isUuid, ensureCustomer, config, express } = deps;
-  const subscriptionRequired = Boolean(config.subscriptionPriceId || config.subscriptionCents);
+  const subscriptionRequired = true;
 
   // Loads :suiteId and lets the suite's owner (or the platform admin) through. Everyone else gets
   // "not found", so nobody can find out which suites exist.
@@ -114,6 +114,11 @@ function registerPrivateRoutes(app, deps) {
     const body = req.body || {};
     if (body.agreeToOwnerTerms !== true) { res.status(400).json({ error: 'Agree to the suite owner terms to list your suite.' }); return; }
     if (req.user.status !== 'active') { res.status(403).json({ error: 'Your account cannot list a suite right now.' }); return; }
+    // Only suite owner accounts (and the platform admin) can list. Professional accounts rent chairs.
+    if (req.user.accountType !== 'owner' && !req.user.isOwner) {
+      res.status(403).json({ error: 'Only suite owner accounts can list a suite. Professional accounts are for renting chairs.' });
+      return;
+    }
     const { value, error } = suitesLib.validateSuite(body);
     if (error) { res.status(400).json({ error }); return; }
     const { rows: [count] } = await pool.query('SELECT count(*)::int AS n FROM suites WHERE owner_id = $1', [req.user.id]);
@@ -175,7 +180,19 @@ function registerPrivateRoutes(app, deps) {
       [req.suite.id, ...columns(value)],
     );
     await audit(req.user.id, req.suite.id, 'edit_suite', req.suite.id);
-    res.json({ suite: await ownerResponse(await loadSuite(pool, req.suite.id)) });
+    // A different number of chairs can mean a different monthly fee. Move a running subscription to it.
+    const newFee = suitesLib.subscriptionCents(value.chairCount);
+    let billingNote = null;
+    if (req.suite.subscriptionId && !req.suite.comped && ['active', 'trialing'].includes(req.suite.subscriptionStatus)
+        && newFee !== suitesLib.subscriptionCents(req.suite.chairCount)) {
+      try {
+        await payments.updateSubscriptionAmount({ subscriptionId: req.suite.subscriptionId, amountCents: newFee });
+      } catch (err) {
+        console.error('could not move subscription to new price', req.suite.id, err.message);
+        billingNote = 'Your suite was saved, but we could not update your monthly fee yet. Email support so it is fixed.';
+      }
+    }
+    res.json({ suite: await ownerResponse(await loadSuite(pool, req.suite.id)), billingNote });
   }));
 
   // ----- Photos -----
@@ -238,8 +255,7 @@ function registerPrivateRoutes(app, deps) {
     const session = await payments.createSubscriptionCheckout({
       suiteId: req.suite.id,
       customerId,
-      priceId: config.subscriptionPriceId || null,
-      amountCents: config.subscriptionCents,
+      amountCents: suitesLib.subscriptionCents(req.suite.chairCount),
       trialDays: config.trialDays,
       successUrl: `${config.appUrl}/?owner=${req.suite.id}&subscribed=1`,
       cancelUrl: `${config.appUrl}/?owner=${req.suite.id}`,

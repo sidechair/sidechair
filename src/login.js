@@ -68,7 +68,7 @@ async function issueCode({ store, sms, phone, secret, now = new Date(), random =
 
 // Checks the code. A new phone number also needs a name and email to make the account; if
 // those are missing the code is NOT used up, so the person can add them and try again.
-async function verifyCode({ store, phone, code, name, email, secret, ownerPhone, now = new Date(), newToken }) {
+async function verifyCode({ store, phone, code, name, email, accountType, secret, ownerPhone, now = new Date(), newToken }) {
   const normalized = normalizePhone(phone);
   if (!normalized || !/^\d{6}$/.test(String(code || ''))) {
     return { ok: false, status: 400, error: 'Enter the 6-digit code from your text.' };
@@ -86,15 +86,18 @@ async function verifyCode({ store, phone, code, name, email, secret, ownerPhone,
   let user = await store.findUserByPhone(normalized);
   if (!user) {
     const account = validateNewAccount({ name, email });
+    if (!account.error && !isOwner && !['professional', 'owner'].includes(accountType)) {
+      return { ok: false, status: 409, needsProfile: true, error: 'Choose whether you are a professional renting a chair or a suite owner.' };
+    }
     if (account.error) return { ok: false, status: 409, needsProfile: true, error: account.error };
     // Uses up the code first, so two quick requests can never create two accounts.
     if (!(await store.consumeCode(open.id))) return { ok: false, status: 400, error: 'That code was already used.' };
-    user = await store.createUser({ name: account.name, email: account.email, phone: normalized, isOwner });
+    user = await store.createUser({ name: account.name, email: account.email, phone: normalized, isOwner, accountType });
   } else {
     if (!(await store.consumeCode(open.id))) return { ok: false, status: 400, error: 'That code was already used.' };
     if (isOwner && !user.isOwner) {
       await store.setOwner(user.id, true);
-      user = { ...user, isOwner: true };
+      user = { ...user, isOwner: true, accountType: 'owner' };
     }
   }
 

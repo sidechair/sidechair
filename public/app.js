@@ -190,7 +190,7 @@
     });
     $('verify').addEventListener('click', function () {
       var btn = this; btn.disabled = true; $('authNote').textContent = '';
-      api('POST', '/api/auth/verify', { phone: $('aPhone').value, code: $('aCode').value.trim(), name: $('aName').value, email: $('aEmail').value }).then(function () { return loadAll(); })
+      api('POST', '/api/auth/verify', { phone: $('aPhone').value, code: $('aCode').value.trim(), name: $('aName').value, email: $('aEmail').value, accountType: (document.querySelector('input[name=aType]:checked') || {}).value }).then(function () { return loadAll(); })
         .catch(function (e) { if (e.data && e.data.needsProfile) { state.needsProfile = true; renderAuth(); } $('authNote').textContent = e.message; })
         .then(function () { btn.disabled = false; });
     });
@@ -458,16 +458,16 @@
     return '<span class="badge warn">' + (m[s.status] || s.status) + '</span>';
   }
   function renderOwned() {
-    var m = state.me, sec = $('ownerSec'); sec.hidden = !m; if (!m) return;
+    var m = state.me, sec = $('ownerSec'); sec.hidden = !(m && (m.accountType === 'owner' || m.isAdmin)); if (sec.hidden) return;
     $('ownedList').innerHTML = state.owned.length ? state.owned.map(function (s) {
       var thumbs = (s.photos || []).map(function (id) { return '<figure><img alt="" src="/api/marketplace/photos/' + esc(id) + '"><button type="button" aria-label="Remove photo" data-delphoto="' + esc(s.id) + '|' + esc(id) + '">&times;</button></figure>'; }).join('');
       var todo = s.checklist.length ? '<div class="callout"><b>Before you can go live:</b><ul>' + s.checklist.map(function (c) { return '<li>' + esc(c) + '</li>'; }).join('') + '</ul></div>' : '';
       var btns = '<button type="button" class="btn ghost" data-edit="' + s.id + '">Edit details</button>';
       btns += '<button type="button" class="btn ghost" data-connect="' + s.id + '">' + (s.payoutsEnabled ? 'Update bank details' : s.hasStripeAccount ? 'Finish getting paid' : 'Get paid with Stripe') + '</button>';
-      if (s.subscriptionRequired && !s.comped) btns += (s.subscriptionStatus === 'active' || s.subscriptionStatus === 'trialing') ? '<button type="button" class="btn ghost" data-portal="' + s.id + '">Manage billing</button>' : '<button type="button" class="btn ghost" data-subscribe="' + s.id + '">Start monthly subscription</button>';
+      if (s.subscriptionRequired && !s.comped) btns += (s.subscriptionStatus === 'active' || s.subscriptionStatus === 'trialing') ? '<button type="button" class="btn ghost" data-portal="' + s.id + '">Manage billing</button>' : '<button type="button" class="btn ghost" data-subscribe="' + s.id + '">Start ' + cents(s.monthlyFeeCents) + ' monthly subscription</button>';
       btns += s.bookable || s.status === 'active' ? '<button type="button" class="btn ghost" data-pause="' + s.id + '">Pause listing</button>' : (s.status !== 'suspended' ? '<button type="button" class="btn" data-publish="' + s.id + '">Go live</button>' : '');
       btns += '<button type="button" class="btn ghost" data-dash="' + s.id + '">Open dashboard</button>';
-      return '<div class="bitem ownercard"><div class="when">' + esc(s.name) + ' ' + statusBadge(s) + '</div><div class="sub">' + esc(s.city + ', ' + s.state) + (s.slug ? ' &middot; ' + esc(location.origin + '/?suite=' + s.slug) : '') + '</div>' + todo +
+      return '<div class="bitem ownercard"><div class="when">' + esc(s.name) + ' ' + statusBadge(s) + '</div><div class="sub">' + esc(s.city + ', ' + s.state) + (s.slug ? ' &middot; ' + esc(location.origin + '/?suite=' + s.slug) : '') + '</div><div class="sub">Monthly fee: ' + cents(s.monthlyFeeCents) + ' for ' + s.chairCount + (s.chairCount === 1 ? ' chair' : ' chairs') + (s.comped ? ' (waived)' : '') + '</div>' + todo +
         '<div class="thumbs">' + thumbs + '</div><label class="btn ghost" style="cursor:pointer">Add a photo<input type="file" accept="image/jpeg,image/png" data-photo="' + s.id + '" hidden></label><div class="actions">' + btns + '</div></div>';
     }).join('') : '<div class="empty">You have not listed a suite yet.</div>';
     var sel = $('ownSel'), opts = state.owned.map(function (s) { return '<option value="' + s.id + '"' + (s.id === state.ownSuiteId ? ' selected' : '') + '>' + esc(s.name) + '</option>'; }).join('');
@@ -538,13 +538,17 @@
   }
   function wireOwned() {
     $('newSuite').addEventListener('click', function () { openForm(null); });
+    $('sfChairs').addEventListener('input', function () {
+      var n = Number(this.value), fee = n <= 4 ? 1999 : n <= 8 ? 3500 : 4000;
+      $('sfNote').textContent = n >= 1 ? 'Monthly fee for ' + n + (n === 1 ? ' chair' : ' chairs') + ': ' + cents(fee) + '.' : '';
+    });
     $('sfCancel').addEventListener('click', function () { $('suiteForm').hidden = true; });
     $('sfSave').addEventListener('click', function () {
       var btn = this, body;
       try { body = formBody(); } catch (err) { $('sfNote').textContent = err.message; return; }
       btn.disabled = true; $('sfNote').textContent = '';
       var req = state.editingId ? api('PUT', '/api/suites/' + state.editingId, body) : api('POST', '/api/suites', body);
-      req.then(function (j) { $('suiteForm').hidden = true; state.ownSuiteId = j.suite.id; toast('Saved. Finish the checklist below to go live.'); return loadOwned(); })
+      req.then(function (j) { $('suiteForm').hidden = true; state.ownSuiteId = j.suite.id; toast(j.billingNote || 'Saved. Finish the checklist below to go live.'); return loadOwned(); })
         .catch(function (e) { $('sfNote').textContent = e.message; fail(e); }).then(function () { btn.disabled = false; });
     });
     $('ownedList').addEventListener('change', function (e) {

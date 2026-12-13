@@ -20,6 +20,8 @@ CREATE TABLE users (
   status             text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned', 'payment_due')),
   -- true only for the platform admin (the phone in OWNER_PHONE). Suite owners are found through suites.owner_id.
   is_owner           boolean NOT NULL DEFAULT false,
+  -- Chosen at sign-up. Professionals rent chairs and are free. Owners list suites and pay Side Chair a monthly fee.
+  account_type       text NOT NULL DEFAULT 'professional' CHECK (account_type IN ('professional', 'owner')),
   created_at         timestamptz NOT NULL DEFAULT now()
 );
 

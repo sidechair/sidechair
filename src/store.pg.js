@@ -213,20 +213,21 @@ function createStore(pool) {
     },
 
     async findUserByPhone(phone) {
-      const { rows } = await pool.query('SELECT id, name, email, phone, status, is_owner FROM users WHERE phone = $1', [phone]);
-      return rows.length ? { id: rows[0].id, name: rows[0].name, email: rows[0].email, phone: rows[0].phone, status: rows[0].status, isOwner: rows[0].is_owner } : null;
+      const { rows } = await pool.query('SELECT id, name, email, phone, status, is_owner, account_type FROM users WHERE phone = $1', [phone]);
+      return rows.length ? { id: rows[0].id, name: rows[0].name, email: rows[0].email, phone: rows[0].phone, status: rows[0].status, isOwner: rows[0].is_owner, accountType: rows[0].account_type } : null;
     },
 
-    async createUser({ name, email, phone, isOwner }) {
+    async createUser({ name, email, phone, isOwner, accountType }) {
+      const type = isOwner || accountType === 'owner' ? 'owner' : 'professional';
       const { rows } = await pool.query(
-        'INSERT INTO users (name, email, phone, is_owner) VALUES ($1, $2, $3, $4) RETURNING id, name, email, phone, status, is_owner',
-        [name, email, phone, Boolean(isOwner)],
+        'INSERT INTO users (name, email, phone, is_owner, account_type) VALUES ($1, $2, $3, $4, $5) RETURNING id, name, email, phone, status, is_owner, account_type',
+        [name, email, phone, Boolean(isOwner), type],
       );
-      return { id: rows[0].id, name: rows[0].name, email: rows[0].email, phone: rows[0].phone, status: rows[0].status, isOwner: rows[0].is_owner };
+      return { id: rows[0].id, name: rows[0].name, email: rows[0].email, phone: rows[0].phone, status: rows[0].status, isOwner: rows[0].is_owner, accountType: rows[0].account_type };
     },
 
     async setOwner(userId, isOwner) {
-      await pool.query('UPDATE users SET is_owner = $2 WHERE id = $1', [userId, Boolean(isOwner)]);
+      await pool.query("UPDATE users SET is_owner = $2, account_type = CASE WHEN $2 THEN 'owner' ELSE account_type END WHERE id = $1", [userId, Boolean(isOwner)]);
     },
 
     async createSession({ userId, tokenHash, expiresAt }) {
@@ -235,11 +236,11 @@ function createStore(pool) {
 
     async userForSession(tokenHash, now) {
       const { rows } = await pool.query(
-        `SELECT u.id, u.status, u.is_owner FROM sessions s JOIN users u ON u.id = s.user_id
+        `SELECT u.id, u.status, u.is_owner, u.account_type FROM sessions s JOIN users u ON u.id = s.user_id
           WHERE s.token_hash = $1 AND s.expires_at > $2`,
         [tokenHash, now],
       );
-      return rows.length ? { id: rows[0].id, status: rows[0].status, isOwner: rows[0].is_owner } : null;
+      return rows.length ? { id: rows[0].id, status: rows[0].status, isOwner: rows[0].is_owner, accountType: rows[0].account_type } : null;
     },
 
     async deleteSession(tokenHash) {
@@ -250,7 +251,7 @@ function createStore(pool) {
 
     async getProfile(userId) {
       const { rows } = await pool.query(
-        `SELECT u.id, u.name, u.email, u.phone, u.status, u.is_owner, u.braiding_only, u.sms_consent_at, u.terms_accepted_at,
+        `SELECT u.id, u.name, u.email, u.phone, u.status, u.is_owner, u.account_type, u.braiding_only, u.sms_consent_at, u.terms_accepted_at,
                 COALESCE((SELECT array_agg(kind) FROM documents d WHERE d.user_id = u.id), '{}') AS doc_kinds
            FROM users u WHERE u.id = $1`,
         [userId],
@@ -258,7 +259,7 @@ function createStore(pool) {
       if (!rows.length) return null;
       const row = rows[0];
       return {
-        id: row.id, name: row.name, email: row.email, phone: row.phone, status: row.status, isOwner: row.is_owner,
+        id: row.id, name: row.name, email: row.email, phone: row.phone, status: row.status, isOwner: row.is_owner, accountType: row.account_type,
         braidingOnly: row.braiding_only, smsConsent: Boolean(row.sms_consent_at), termsAccepted: Boolean(row.terms_accepted_at), docKinds: row.doc_kinds,
       };
     },

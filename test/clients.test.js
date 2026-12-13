@@ -167,6 +167,7 @@ function recorder(returns = {}) {
     checkout: { sessions: { create: rec('checkout.create') } },
     billingPortal: { sessions: { create: rec('portal.create') } },
     refunds: { create: rec('refunds.create') },
+    subscriptions: { retrieve: async () => ({ items: { data: [{ id: 'si_1', price: { unit_amount: returns.currentAmount || 1999, product: 'prod_1' } }] } }), update: rec('subscriptions.update') },
   };
 }
 
@@ -238,4 +239,19 @@ test('a platform-owned suite has no payout to take back, so refunds leave revers
   await pay.refundOvertime({ paymentIntentId: 'pi_2', partId: 'p2', reverseTransfer: false });
   assert.deepEqual(stripe.calls[0].args[0], { payment_intent: 'pi_1', amount: 500 });
   assert.deepEqual(stripe.calls[1].args[0], { payment_intent: 'pi_2' });
+});
+
+test('moving to a bigger chair count changes the running subscription price, and leaves it alone when the tier is the same', async () => {
+  const stripe = recorder();
+  const pay = makeStripePayments(stripe);
+  const same = await pay.updateSubscriptionAmount({ subscriptionId: 'sub_1', amountCents: 1999 });
+  assert.equal(same.changed, false);
+  assert.equal(stripe.calls.length, 0);
+  const up = await pay.updateSubscriptionAmount({ subscriptionId: 'sub_1', amountCents: 3500 });
+  assert.equal(up.changed, true);
+  const [id, params] = stripe.calls[0].args;
+  assert.equal(id, 'sub_1');
+  assert.equal(params.items[0].id, 'si_1');
+  assert.equal(params.items[0].price_data.unit_amount, 3500);
+  assert.equal(params.items[0].price_data.product, 'prod_1');
 });

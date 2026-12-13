@@ -21,12 +21,10 @@ const REQUIRED = ['DATABASE_URL', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 
 const missingSettings = REQUIRED.filter((name) => !process.env[name]);
 if (missingSettings.length) throw new Error(`Missing settings: ${missingSettings.join(', ')}`);
 
-// Optional settings. SUITE_PRICE_ID (a Stripe price) or SUITE_MONTHLY_CENTS sets the monthly fee a
-// suite owner pays Side Chair. With neither, owners are not charged and the admin must comp suites.
+// Optional setting. SUITE_TRIAL_DAYS gives new suite subscriptions a free trial. The monthly fee
+// itself is set by chair count in src/suites.js (subscriptionCents). Professionals are never charged.
 const config = {
   appUrl: process.env.APP_URL,
-  subscriptionPriceId: process.env.SUITE_PRICE_ID || null,
-  subscriptionCents: Number(process.env.SUITE_MONTHLY_CENTS) || 0,
   trialDays: Number(process.env.SUITE_TRIAL_DAYS) || 0,
 };
 const WEBHOOK_SECRETS = [process.env.STRIPE_WEBHOOK_SECRET, process.env.STRIPE_CONNECT_WEBHOOK_SECRET].filter(Boolean);
@@ -196,8 +194,8 @@ app.post('/api/auth/request-code', wrap(async (req, res) => {
 // A new phone number also sends name and email. Without them the answer is needsProfile: true and
 // the code stays valid, so the page can ask for them and send the same code again.
 app.post('/api/auth/verify', wrap(async (req, res) => {
-  const { phone, code, name, email } = req.body || {};
-  const result = await login.verifyCode({ store, phone, code, name, email, secret: process.env.SESSION_SECRET, ownerPhone: process.env.OWNER_PHONE });
+  const { phone, code, name, email, accountType } = req.body || {};
+  const result = await login.verifyCode({ store, phone, code, name, email, accountType, secret: process.env.SESSION_SECRET, ownerPhone: process.env.OWNER_PHONE });
   if (!result.ok) { res.status(result.status).json({ error: result.error, needsProfile: Boolean(result.needsProfile) }); return; }
   res.setHeader('Set-Cookie', login.sessionCookie(result.token));
   res.json({ signedIn: true });
