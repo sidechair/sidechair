@@ -1,15 +1,19 @@
 {
-  "name": "chairside-suites-backend",
+  "name": "side-chair",
   "version": "0.1.0",
   "private": true,
-  "description": "Starter backend: card on file, automatic $25 overtime charge, text reminders, strikes and owner controls.",
+  "description": "Side Chair: a marketplace for salon suites. Booking, Stripe Connect payouts, monthly suite subscriptions, automatic overtime charges, text reminders.",
   "scripts": {
     "test": "node --test",
     "start": "node src/server.js",
     "worker": "node src/worker.js",
-    "migrate": "psql \"$DATABASE_URL\" -f schema.sql"
+    "migrate": "psql \"$DATABASE_URL\" -f schema.sql",
+    "check:sql": "node scripts/check-sql.js",
+    "smoke": "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f scripts/smoke.sql"
   },
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
     "express": "^4.19.2",
     "pg": "^8.11.3",

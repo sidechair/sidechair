@@ -17,6 +17,12 @@ const part = (over = {}) => ({
   paymentMethodId: 'pm_1',
   endsAt: END,
   checkoutAt: null,
+  suiteId: 's1',
+  tz: 'America/New_York',
+  graceMinutes: 15,
+  overtimeCents: 2500,
+  strikesToBan: 2,
+  destinationAccountId: 'acct_1',
   ...over,
 });
 
@@ -35,16 +41,17 @@ function makeWorld({ parts = [], jobs = [], chargeResult = { id: 'pi_1', status:
     async partsAwaitingReview() { return [...state.parts.values()].filter((p) => p.reviewStatus === null); },
     async getCharge(partId) { return state.charges.get(partId) || null; },
     async saveCharge(charge) { state.charges.set(charge.partId, { ...charge }); return { ...charge }; },
-    async addStrike(userId, partId) {
-      const set = state.strikes.get(userId) || new Set();
+    async addStrike({ suiteId, userId, partId, strikesToBan }) {
+      const key = `${suiteId}:${userId}`; // strikes are counted per suite
+      const set = state.strikes.get(key) || new Set();
       set.add(partId);
-      state.strikes.set(userId, set);
-      const banned = set.size >= 2;
+      state.strikes.set(key, set);
+      const banned = set.size >= strikesToBan;
       if (banned) state.userStatus.set(userId, 'banned');
       return { count: set.size, banned };
     },
     async setPartStatus(id, status) { state.parts.get(id).reviewStatus = status; },
-    async setUserStatus(userId, status) { state.userStatus.set(userId, status); },
+    async setMemberStatus(suiteId, userId, status) { state.userStatus.set(userId, status); },
     async claimDueJobs() {
       const due = [...state.jobs.values()].filter((j) => j.status === 'pending');
       due.forEach((j) => { j.status = 'sending'; });
@@ -77,11 +84,13 @@ test('no check-out after the grace period charges $25 automatically and texts a 
   assert.equal(out.charged, 1);
   assert.equal(w.state.stripeCalls.length, 1);
   assert.equal(w.state.stripeCalls[0].partId, 'p1');
+  assert.equal(w.state.stripeCalls[0].amountCents, 2500);
+  assert.equal(w.state.stripeCalls[0].destinationAccountId, 'acct_1');
   assert.equal(w.state.charges.get('p1').amountCents, 2500);
   assert.equal(w.state.parts.get('p1').reviewStatus, 'charged');
-  assert.equal(w.state.strikes.get('u1').size, 1);
+  assert.equal(w.state.strikes.get('s1:u1').size, 1);
   assert.notEqual(w.state.userStatus.get('u1'), 'banned');
-  assert.match(w.state.sms[0].body, /first overtime/);
+  assert.match(w.state.sms[0].body, /overtime number 1.*banned/);
 });
 
 test('a check-out after the grace period is charged too', async () => {
@@ -102,7 +111,7 @@ test('the second overtime bans the professional', async () => {
   const w = makeWorld({ parts: [part({ id: 'p1' }), part({ id: 'p2' })] });
   await settleOvertime({ ...w, now: AFTER, log: quiet });
   assert.equal(w.state.userStatus.get('u1'), 'banned');
-  assert.match(w.state.sms.at(-1).body, /second overtime.*ended/);
+  assert.match(w.state.sms.at(-1).body, /overtime number 2.*ended/);
 });
 
 test('running the worker again never charges the same shift twice', async () => {
@@ -110,7 +119,7 @@ test('running the worker again never charges the same shift twice', async () => 
   await settleOvertime({ ...w, now: AFTER, log: quiet });
   await settleOvertime({ ...w, now: new Date('2026-11-08T21:20:00Z'), log: quiet });
   assert.equal(w.state.stripeCalls.length, 1);
-  assert.equal(w.state.strikes.get('u1').size, 1);
+  assert.equal(w.state.strikes.get('s1:u1').size, 1);
 });
 
 test('after a crash between saving the charge and finishing, the saved charge is reused', async () => {
@@ -119,7 +128,7 @@ test('after a crash between saving the charge and finishing, the saved charge is
   const out = await settleOvertime({ ...w, now: AFTER, log: quiet });
   assert.equal(w.state.stripeCalls.length, 0);
   assert.equal(out.charged, 1);
-  assert.equal(w.state.strikes.get('u1').size, 1);
+  assert.equal(w.state.strikes.get('s1:u1').size, 1);
 });
 
 test('a declined card holds the account, still records the strike, and texts the professional', async () => {
@@ -128,7 +137,7 @@ test('a declined card holds the account, still records the strike, and texts the
   assert.equal(out.chargeFailed, 1);
   assert.equal(w.state.parts.get('p1').reviewStatus, 'charge_failed');
   assert.equal(w.state.userStatus.get('u1'), 'payment_due');
-  assert.equal(w.state.strikes.get('u1').size, 1);
+  assert.equal(w.state.strikes.get('s1:u1').size, 1);
   assert.match(w.state.sms[0].body, /couldn't charge/);
 });
 
@@ -194,4 +203,50 @@ test('an unpaid checkout page is closed when its hold runs out, and an old-style
   assert.equal(out.released, 2);
   assert.deepEqual(closed, ['cs_1']);
   assert.deepEqual(cancelled, ['pi_2']);
+});
+
+// ---------- Marketplace: every suite has its own terms ----------
+
+test('a suite with its own fee, grace period and payout account is charged on those terms', async () => {
+  // 30-minute grace: 15 minutes after the end is still fine, 31 is not. Fee is $40.
+  const owner = part({ graceMinutes: 30, overtimeCents: 4000, destinationAccountId: 'acct_other', tz: 'America/Chicago' });
+  const early = makeWorld({ parts: [owner] });
+  const stillFine = await settleOvertime({ ...early, now: AFTER, log: quiet }); // 16 minutes after
+  assert.equal(stillFine.pending, 1);
+  assert.equal(early.state.stripeCalls.length, 0);
+
+  const late = await settleOvertime({ ...early, now: new Date('2026-11-08T21:31:00Z'), log: quiet });
+  assert.equal(late.charged, 1);
+  assert.equal(early.state.stripeCalls[0].amountCents, 4000);
+  assert.equal(early.state.stripeCalls[0].destinationAccountId, 'acct_other');
+  assert.equal(early.state.charges.get('p1').amountCents, 4000);
+  assert.match(early.state.sms[0].body, /\$40 was charged/);
+});
+
+test('each suite sets its own strike limit, and strikes at one suite do not count at another', async () => {
+  const w = makeWorld({ parts: [
+    part({ id: 'a1', suiteId: 's1', strikesToBan: 3 }),
+    part({ id: 'a2', suiteId: 's1', strikesToBan: 3 }),
+    part({ id: 'b1', suiteId: 's2', strikesToBan: 3 }),
+  ] });
+  await settleOvertime({ ...w, now: AFTER, log: quiet });
+  // Two strikes at suite 1 (limit 3) and one at suite 2: nobody is banned.
+  assert.equal(w.state.strikes.get('s1:u1').size, 2);
+  assert.equal(w.state.strikes.get('s2:u1').size, 1);
+  assert.notEqual(w.state.userStatus.get('u1'), 'banned');
+});
+
+test('a suite with no overtime fee never charges, but records nothing as charged', async () => {
+  const w = makeWorld({ parts: [part({ overtimeCents: 0 })] });
+  const out = await settleOvertime({ ...w, now: AFTER, log: quiet });
+  assert.equal(out.charged, 0);
+  assert.equal(w.state.stripeCalls.length, 0);
+  assert.equal(w.state.parts.get('p1').reviewStatus, 'ok');
+});
+
+test('reminders use the suite fee and time zone', async () => {
+  const job = { id: 'j1', kind: 'end', userId: 'u1', phone: '+15555550100', smsConsentAt: new Date('2026-01-01'), endsAt: END, strikeCount: 0, checkoutAt: null, tz: 'America/Chicago', graceMinutes: 30, overtimeCents: 4000, strikesToBan: 3 };
+  const w = makeWorld({ jobs: [job] });
+  await sendDueReminders({ store: w.store, sms: w.sms, log: quiet });
+  assert.match(w.state.sms[0].body, /30-minute grace period.*3:30\s?PM.*\$40 overtime/);
 });

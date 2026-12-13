@@ -14,11 +14,13 @@ function sniffType(buf) {
   return null;
 }
 
-// Insurance is always required. A cosmetology license is required unless the professional only
-// does braiding.
-function missingDocs({ braidingOnly }, uploadedKinds) {
+// Each suite decides what it asks for (both by default). A cosmetology license is never asked of a
+// professional who only does braiding.
+function missingDocs({ braidingOnly }, uploadedKinds, { requireInsurance = true, requireLicense = true } = {}) {
   const have = new Set(uploadedKinds);
-  const need = braidingOnly ? ['insurance'] : ['insurance', 'license'];
+  const need = [];
+  if (requireInsurance) need.push('insurance');
+  if (requireLicense && !braidingOnly) need.push('license');
   return need.filter((kind) => !have.has(kind));
 }
 

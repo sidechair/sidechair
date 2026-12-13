@@ -51,7 +51,7 @@ test('overlap rules: the 2 pm block clashes with both shifts, back-to-back shift
 test('reminders run 60, 30 and 15 minutes before the end, at the end, and 10 minutes into the grace period', () => {
   const { endsAt } = rules.slotTimes('2026-11-08', 'shift', 0);
   const schedule = rules.reminderSchedule(endsAt);
-  assert.deepEqual(schedule.map((job) => job.kind), ['t-60', 't-30', 't-15', 'end', 'grace-10']);
+  assert.deepEqual(schedule.map((job) => job.kind), ['t-60', 't-30', 't-15', 'end', 'grace-warn']);
   assert.equal(iso(schedule[0].runAt), '2026-11-08T20:00:00.000Z');
   assert.equal(iso(schedule[3].runAt), '2026-11-08T21:00:00.000Z');
   assert.equal(iso(schedule[4].runAt), '2026-11-08T21:10:00.000Z');
@@ -60,7 +60,7 @@ test('reminders run 60, 30 and 15 minutes before the end, at the end, and 10 min
 test('reminders already in the past at booking time are skipped', () => {
   const { endsAt } = rules.slotTimes('2026-11-08', 'shift', 0);
   const schedule = rules.reminderSchedule(endsAt, new Date('2026-11-08T20:40:00Z'));
-  assert.deepEqual(schedule.map((job) => job.kind), ['t-15', 'end', 'grace-10']);
+  assert.deepEqual(schedule.map((job) => job.kind), ['t-15', 'end', 'grace-warn']);
 });
 
 test('overtime: on time, late, never checked out, still inside grace', () => {
@@ -88,8 +88,8 @@ test('reminder text carries the end time, the grace period and the consequence',
   const endsAt = new Date('2026-11-08T21:00:00Z'); // 4:00 PM in New York
   assert.match(rules.reminderText('t-15', { endsAt }), /4:00\s?PM/);
   assert.match(rules.reminderText('end', { endsAt }), /15-minute grace period.*4:15\s?PM/);
-  assert.match(rules.reminderText('charged', { endsAt, strikeCount: 1 }), /first overtime.*banned/);
-  assert.match(rules.reminderText('charged', { endsAt, strikeCount: 2 }), /second overtime.*ended/);
+  assert.match(rules.reminderText('charged', { endsAt, strikeCount: 1 }), /overtime number 1.*banned/);
+  assert.match(rules.reminderText('charged', { endsAt, strikeCount: 2 }), /overtime number 2.*ended/);
   assert.match(rules.reminderText('charge-failed', { endsAt, strikeCount: 1 }), /couldn't charge/);
   assert.throws(() => rules.reminderText('nope', { endsAt }));
 });
@@ -130,4 +130,46 @@ test('the confirmation text names the chair, the day, the times and the address'
   assert.match(text, /605 Lake Ave, Suite 14/);
   assert.match(text, /\$25 overtime/);
   assert.match(rules.confirmationText({ startsAt, endsAt, chairs: [1, 2], address: 'x' }), /Chairs 1 and 2,/);
+});
+
+// ---------- Marketplace: per-suite terms ----------
+
+test('a suite can set its own slots, prices and time zone', () => {
+  const slots = { shift: [[9, 17]], block: [[10, 14]] };
+  const prices = { shift: { 1: 6000, 3: 15000 } };
+  const t = rules.slotTimes('2026-12-01', 'shift', 0, 'America/Chicago', slots);
+  assert.equal(t.startsAt.toISOString(), '2026-12-01T15:00:00.000Z'); // 9 am Central
+  assert.equal(rules.priceCents('shift', 3, prices), 15000);
+  assert.throws(() => rules.priceCents('shift', 2, prices));
+  assert.throws(() => rules.slotTimes('2026-12-01', 'shift', 1, 'America/Chicago', slots));
+});
+
+test('cancellation windows follow the suite terms', () => {
+  const startsAt = new Date('2026-12-10T15:00:00Z');
+  const now = new Date('2026-12-08T15:00:00Z'); // 48 hours ahead
+  assert.equal(rules.cancellationRefund({ startsAt, priceCents: 10000 }, now).percent, 100);
+  const strict = { fullRefundHours: 72, lateRefundPercent: 25 };
+  const out = rules.cancellationRefund({ startsAt, priceCents: 10000 }, now, strict);
+  assert.deepEqual([out.percent, out.refundCents], [25, 2500]);
+});
+
+test('a longer grace period moves the overtime deadline and the last warning', () => {
+  const endsAt = new Date('2026-11-08T21:00:00Z');
+  assert.equal(rules.graceEnd(endsAt, 30).toISOString(), '2026-11-08T21:30:00.000Z');
+  assert.equal(rules.evaluateOvertime({ endsAt, checkoutAt: null }, new Date('2026-11-08T21:20:00Z'), 30), 'pending');
+  assert.equal(rules.evaluateOvertime({ endsAt, checkoutAt: null }, new Date('2026-11-08T21:31:00Z'), 30), 'overtime');
+  const warn = rules.reminderSchedule(endsAt, null, 30).find((j) => j.kind === 'grace-warn');
+  assert.equal(warn.runAt.toISOString(), '2026-11-08T21:25:00.000Z');
+  assert.equal(rules.reminderSchedule(endsAt, null, 5).some((j) => j.kind === 'grace-warn'), false);
+});
+
+test('strike limits are the suite\'s own', () => {
+  assert.equal(rules.applyStrike({ count: 1 }, 3).banned, false);
+  assert.equal(rules.applyStrike({ count: 2 }, 3).banned, true);
+  assert.equal(rules.reverseStrike({ count: 3 }, 3).banned, false);
+});
+
+test('texts name the suite and its own fee', () => {
+  const text = rules.confirmationText({ startsAt: new Date('2026-12-08T15:00:00Z'), endsAt: new Date('2026-12-08T23:00:00Z'), chairs: [3], address: '1 Main St', suiteName: 'Studio 9', overtimeCents: 4000, graceMinutes: 10, tz: 'America/Chicago' });
+  assert.match(text, /booked at Studio 9!.*Chair 3.*9:00\s?AM to 5:00\s?PM.*\$40 overtime charge applies 10 minutes/);
 });

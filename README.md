@@ -35,6 +35,18 @@ Adds what the booking page cannot do alone: a saved card, payment of the rental 
 - `PUT /api/owner/users/:id/status` sets a professional to `active`, `banned` or `payment_due`. Send `{"status": "active", "resetStrikes": true}` to also clear their strikes. Every change is logged in `owner_actions`.
 - `POST /api/owner/parts/:id/reverse` refunds an overtime charge, clears its strike, and lifts a ban or hold that came from it.
 
+## Marketplace (any salon or suite can list)
+
+Side Chair is now multi-tenant. Any signed-in user can list a suite (`POST /api/suites`), set its chairs, shifts, prices, overtime fee, grace period, strikes, refund terms and document requirements, upload photos, and manage their own bookings and professionals. Professionals browse `/api/marketplace/suites` and book across locations. The old single-suite `/api/owner/*` routes are gone; use `/api/suites/:suiteId/...` instead. `OWNER_PHONE` is now the platform admin.
+
+- **Payouts:** Stripe Connect Express. Each suite owner connects a bank account (`POST /api/suites/:id/connect`). Rentals are destination charges, so the owner is paid out automatically. The platform keeps no per-booking cut. Refunds reverse the transfer. The platform carries refund and dispute liability, so keep that in mind.
+- **Fee:** a monthly subscription per suite through Stripe Checkout. Set `SUITE_PRICE_ID` (or `SUITE_MONTHLY_CENTS`) and optionally `SUITE_TRIAL_DAYS`. An admin can waive it for a suite ("comp").
+- **Going live:** a suite shows in the marketplace only when it is active, payouts are enabled, and it is comped or has an active or trialing subscription (view `live_suites`). The street address is hidden until a professional has paid.
+- **Webhooks:** also send `account.updated` and `customer.subscription.created`, `.updated`, `.deleted`. If you use a separate Connect endpoint, put its secret in `STRIPE_CONNECT_WEBHOOK_SECRET`.
+- **Your own suite:** the platform's own suite has no Stripe account. Insert it with the admin tools or SQL, set `payouts_enabled = true` and `comped = true`. Upload the photos in `flagship-photos/` through the photo button. The Lake Ave food list shows only for the slug `side-chair`.
+- **Database:** `schema.sql` is for a fresh install. There is no migration from the single-suite schema.
+- **Checks:** `npm run check:sql` prepares every SQL statement against a real Postgres, and `npm run smoke` runs scenario assertions on the schema. The front end was exercised in a browser against a fake API. The server routes themselves have not been run against live Stripe, Twilio or Postgres.
+
 ## Known gaps
 
 - Sign-in is not written (see step 4).

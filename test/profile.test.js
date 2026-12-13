@@ -30,3 +30,10 @@ test('file names shown to the owner are cleaned', () => {
   assert.equal(cleanFilename('', 'application/pdf'), 'upload.pdf');
   assert.ok(MAX_DOC_BYTES >= 5 * 1024 * 1024);
 });
+
+test('each suite decides which documents it asks for', () => {
+  assert.deepEqual(missingDocs({ braidingOnly: false }, [], { requireInsurance: true, requireLicense: false }), ['insurance']);
+  assert.deepEqual(missingDocs({ braidingOnly: false }, ['insurance'], { requireInsurance: true, requireLicense: true }), ['license']);
+  assert.deepEqual(missingDocs({ braidingOnly: false }, [], { requireInsurance: false, requireLicense: false }), []);
+  assert.deepEqual(missingDocs({ braidingOnly: true }, [], { requireInsurance: true, requireLicense: true }), ['insurance']);
+});

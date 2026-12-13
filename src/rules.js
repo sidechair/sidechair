@@ -22,8 +22,8 @@ const PRICE_CENTS = {
   block: { 1: 5000, 2: 7500 },
 };
 
-function priceCents(kind, chairCount) {
-  const price = PRICE_CENTS[kind] && PRICE_CENTS[kind][chairCount];
+function priceCents(kind, chairCount, prices = PRICE_CENTS) {
+  const price = prices[kind] && prices[kind][chairCount];
   if (!price) throw new Error(`Unknown rental: ${kind} with ${chairCount} chair(s)`);
   return price;
 }
@@ -56,8 +56,8 @@ function zonedToUtc(dateStr, hour, tz = TZ) {
   return new Date(utc);
 }
 
-function slotTimes(dateStr, kind, index, tz = TZ) {
-  const slot = SLOTS[kind] && SLOTS[kind][index];
+function slotTimes(dateStr, kind, index, tz = TZ, slots = SLOTS) {
+  const slot = slots[kind] && slots[kind][index];
   if (!slot) throw new Error(`Unknown slot: ${kind} #${index}`);
   return { startsAt: zonedToUtc(dateStr, slot[0], tz), endsAt: zonedToUtc(dateStr, slot[1], tz) };
 }
@@ -66,32 +66,39 @@ function overlaps(a, b) {
   return a.startsAt < b.endsAt && b.startsAt < a.endsAt;
 }
 
-function graceEnd(endsAt) {
-  return new Date(new Date(endsAt).getTime() + GRACE_MINUTES * MINUTE);
+function graceEnd(endsAt, graceMinutes = GRACE_MINUTES) {
+  return new Date(new Date(endsAt).getTime() + graceMinutes * MINUTE);
+}
+
+function dollars(cents) {
+  return `$${(cents / 100).toFixed(cents % 100 ? 2 : 0)}`;
 }
 
 // When each reminder goes out. Reminders already in the past at booking time are skipped.
 // The "charged" text is not scheduled: the worker sends it right after a charge.
-function reminderSchedule(endsAt, now = null) {
+function reminderSchedule(endsAt, now = null, graceMinutes = GRACE_MINUTES) {
   const end = new Date(endsAt).getTime();
   const all = [
     { kind: 't-60', runAt: new Date(end - 60 * MINUTE) },
     { kind: 't-30', runAt: new Date(end - 30 * MINUTE) },
     { kind: 't-15', runAt: new Date(end - 15 * MINUTE) },
     { kind: 'end', runAt: new Date(end) },
-    { kind: 'grace-10', runAt: new Date(end + 10 * MINUTE) },
   ];
+  // The last warning comes five minutes before the grace period runs out. A very short grace
+  // period has no room for one.
+  if (graceMinutes >= 6) all.push({ kind: 'grace-warn', runAt: new Date(end + (graceMinutes - 5) * MINUTE) });
   return now ? all.filter((job) => job.runAt > now) : all;
 }
 
 // What a professional gets back for cancelling a paid booking. Cancelling at least 24 hours
 // before it starts refunds everything, inside 24 hours refunds half, and once it has started
 // it cannot be cancelled.
-function cancellationRefund({ startsAt, priceCents }, now = new Date()) {
+function cancellationRefund({ startsAt, priceCents }, now = new Date(), policy = {}) {
+  const { fullRefundHours = FULL_REFUND_HOURS, lateRefundPercent = LATE_REFUND_PERCENT } = policy;
   const start = new Date(startsAt).getTime();
   if (now.getTime() >= start) return { allowed: false, percent: 0, refundCents: 0 };
-  const full = start - now.getTime() >= FULL_REFUND_HOURS * 60 * MINUTE;
-  const percent = full ? 100 : LATE_REFUND_PERCENT;
+  const full = start - now.getTime() >= fullRefundHours * 60 * MINUTE;
+  const percent = full ? 100 : lateRefundPercent;
   return { allowed: true, percent, refundCents: Math.floor((priceCents * percent) / 100) };
 }
 
@@ -100,15 +107,17 @@ function formatTime(date, tz = TZ) {
 }
 
 // The text a professional gets once a booking is paid and confirmed.
-function confirmationText({ startsAt, endsAt, chairs, address, tz = TZ }) {
+function confirmationText({ startsAt, endsAt, chairs, address, tz = TZ, suiteName = 'Side Chair', overtimeCents = OVERTIME_CENTS, graceMinutes = GRACE_MINUTES }) {
   const day = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', month: 'long', day: 'numeric' }).format(new Date(startsAt));
   const chairLabel = chairs.length > 1 ? `Chairs ${chairs.join(' and ')}` : `Chair ${chairs[0]}`;
-  return `You're booked at Side Chair! ${chairLabel}, ${day}, ${formatTime(new Date(startsAt), tz)} to ${formatTime(new Date(endsAt), tz)}. ${address}. Leave your space clean: a $25 overtime charge applies 15 minutes after your time ends.`;
+  const overtime = overtimeCents > 0 ? ` a ${dollars(overtimeCents)} overtime charge applies ${graceMinutes} minutes after your time ends.` : ' leave on time for the next professional.';
+  return `You're booked at ${suiteName}! ${chairLabel}, ${day}, ${formatTime(new Date(startsAt), tz)} to ${formatTime(new Date(endsAt), tz)}. ${address}. Leave your space clean:${overtime}`;
 }
 
-function reminderText(kind, { endsAt, strikeCount = 0, tz = TZ }) {
+function reminderText(kind, { endsAt, strikeCount = 0, tz = TZ, graceMinutes = GRACE_MINUTES, overtimeCents = OVERTIME_CENTS, strikesToBan = STRIKES_TO_BAN }) {
   const end = formatTime(new Date(endsAt), tz);
-  const out = formatTime(graceEnd(endsAt), tz);
+  const out = formatTime(graceEnd(endsAt, graceMinutes), tz);
+  const fee = dollars(overtimeCents);
   switch (kind) {
     case 't-60':
       return 'One hour left. Finish your last client soon and leave time to clean your chair, station and sink.';
@@ -117,17 +126,17 @@ function reminderText(kind, { endsAt, strikeCount = 0, tz = TZ }) {
     case 't-15':
       return `15 minutes left. Your space needs to be clean and empty by ${end}. The next professional is counting on it.`;
     case 'end':
-      return `Time is up. You have a ${GRACE_MINUTES}-minute grace period. Be out by ${out} to avoid the $25 overtime charge.`;
-    case 'grace-10':
-      return 'Five minutes until the $25 overtime charge. Tap Done and cleaned up when you leave.';
+      return `Time is up. You have a ${graceMinutes}-minute grace period. Be out by ${out} to avoid the ${fee} overtime charge.`;
+    case 'grace-warn':
+      return `Five minutes until the ${fee} overtime charge. Tap Done and cleaned up when you leave.`;
     case 'charged':
-      return strikeCount >= STRIKES_TO_BAN
-        ? '$25 was charged to your card. This is your second overtime, so your access to the app has ended.'
-        : '$25 was charged to your card. This is your first overtime. A second time means you are banned from the app for poor teamwork.';
+      return strikeCount >= strikesToBan
+        ? `${fee} was charged to your card. This is overtime number ${strikeCount}, so your access to this suite has ended.`
+        : `${fee} was charged to your card. This is overtime number ${strikeCount}. ${strikesToBan} overtimes means you are banned from this suite for poor teamwork.`;
     case 'charge-failed':
-      return strikeCount >= STRIKES_TO_BAN
-        ? "We couldn't charge your card the $25 overtime fee. This is your second overtime, so your access to the app has ended."
-        : "We couldn't charge your card the $25 overtime fee. Update your card to keep booking.";
+      return strikeCount >= strikesToBan
+        ? `We couldn't charge your card the ${fee} overtime fee. This is overtime number ${strikeCount}, so your access to this suite has ended.`
+        : `We couldn't charge your card the ${fee} overtime fee. Update your card to keep booking.`;
     default:
       throw new Error(`Unknown reminder kind: ${kind}`);
   }
@@ -137,20 +146,20 @@ function reminderText(kind, { endsAt, strikeCount = 0, tz = TZ }) {
 //   'ok'       left on time (within the grace period)
 //   'overtime' left late, or never tapped Done, once the grace period is over
 //   'pending'  the grace period is still running and no check-out yet
-function evaluateOvertime({ endsAt, checkoutAt }, now = new Date()) {
-  const deadline = graceEnd(endsAt).getTime();
+function evaluateOvertime({ endsAt, checkoutAt }, now = new Date(), graceMinutes = GRACE_MINUTES) {
+  const deadline = graceEnd(endsAt, graceMinutes).getTime();
   if (checkoutAt) return new Date(checkoutAt).getTime() <= deadline ? 'ok' : 'overtime';
   return now.getTime() >= deadline ? 'overtime' : 'pending';
 }
 
-function applyStrike(state) {
+function applyStrike(state, strikesToBan = STRIKES_TO_BAN) {
   const count = ((state && state.count) || 0) + 1;
-  return { count, banned: count >= STRIKES_TO_BAN };
+  return { count, banned: count >= strikesToBan };
 }
 
-function reverseStrike(state) {
+function reverseStrike(state, strikesToBan = STRIKES_TO_BAN) {
   const count = Math.max(0, ((state && state.count) || 0) - 1);
-  return { count, banned: count >= STRIKES_TO_BAN };
+  return { count, banned: count >= strikesToBan };
 }
 
 module.exports = {
@@ -163,6 +172,7 @@ module.exports = {
   LATE_REFUND_PERCENT,
   SLOTS,
   priceCents,
+  dollars,
   zonedToUtc,
   slotTimes,
   overlaps,

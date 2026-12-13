@@ -2,8 +2,6 @@
 
 // Postgres implementation of the store the worker uses. Not yet run against a real database.
 
-const { GRACE_MINUTES, STRIKES_TO_BAN } = require('./rules');
-
 function createStore(pool) {
   async function tx(work) {
     const client = await pool.connect();
@@ -36,13 +34,15 @@ function createStore(pool) {
              LIMIT 50
              FOR UPDATE SKIP LOCKED)
            RETURNING id, part_id, kind)
-         SELECT c.id, c.kind, p.id AS part_id, p.ends_at, p.checkout_at,
+         SELECT c.id, c.kind, p.id AS part_id, p.ends_at, p.checkout_at, p.terms,
                 u.id AS user_id, u.phone, u.sms_consent_at,
+                su.timezone, su.strikes_to_ban,
                 (SELECT count(*) FROM strikes s
-                  WHERE s.user_id = u.id AND s.cleared_at IS NULL)::int AS strike_count
+                  WHERE s.user_id = u.id AND s.suite_id = su.id AND s.cleared_at IS NULL)::int AS strike_count
          FROM claimed c
          JOIN parts p ON p.id = c.part_id
          JOIN reservations r ON r.id = p.reservation_id
+         JOIN suites su ON su.id = r.suite_id
          JOIN users u ON u.id = r.user_id`,
         [now],
       );
@@ -56,6 +56,10 @@ function createStore(pool) {
         phone: row.phone,
         smsConsentAt: row.sms_consent_at,
         strikeCount: row.strike_count,
+        tz: row.timezone,
+        strikesToBan: row.strikes_to_ban,
+        graceMinutes: row.terms.graceMinutes,
+        overtimeCents: row.terms.overtimeCents,
       }));
     },
 
@@ -72,18 +76,20 @@ function createStore(pool) {
 
     async partsAwaitingReview(now) {
       const { rows } = await pool.query(
-        `SELECT p.id, p.ends_at, p.checkout_at,
+        `SELECT p.id, p.ends_at, p.checkout_at, p.terms,
                 u.id AS user_id, u.phone, u.sms_consent_at,
-                u.stripe_customer_id, u.payment_method_id
+                u.stripe_customer_id, u.payment_method_id,
+                su.id AS suite_id, su.timezone, su.strikes_to_ban, su.stripe_account_id
            FROM parts p
            JOIN reservations r ON r.id = p.reservation_id
+           JOIN suites su ON su.id = r.suite_id
            JOIN users u ON u.id = r.user_id
           WHERE p.review_status IS NULL
             AND p.payment_status = 'paid'
-            AND (p.ends_at + make_interval(mins => $2) <= $1 OR p.checkout_at IS NOT NULL)
+            AND (p.ends_at + make_interval(mins => (p.terms->>'graceMinutes')::int) <= $1 OR p.checkout_at IS NOT NULL)
           ORDER BY p.ends_at
           LIMIT 200`,
-        [now, GRACE_MINUTES],
+        [now],
       );
       return rows.map((row) => ({
         id: row.id,
@@ -94,6 +100,12 @@ function createStore(pool) {
         smsConsentAt: row.sms_consent_at,
         customerId: row.stripe_customer_id,
         paymentMethodId: row.payment_method_id,
+        suiteId: row.suite_id,
+        tz: row.timezone,
+        strikesToBan: row.strikes_to_ban,
+        graceMinutes: row.terms.graceMinutes,
+        overtimeCents: row.terms.overtimeCents,
+        destinationAccountId: row.stripe_account_id,
       }));
     },
 
@@ -130,20 +142,27 @@ function createStore(pool) {
       return { partId: rows[0].part_id, status: rows[0].status, stripePaymentIntentId: rows[0].stripe_payment_intent_id };
     },
 
-    // One strike per shift. The second uncleared strike bans the user.
-    async addStrike(userId, partId) {
+    // One strike per shift, counted at that suite. Reaching the suite's limit bans the professional
+    // from that suite only.
+    async addStrike({ suiteId, userId, partId, strikesToBan }) {
       return tx(async (db) => {
         await db.query(
-          'INSERT INTO strikes (user_id, part_id) VALUES ($1, $2) ON CONFLICT (part_id) DO NOTHING',
-          [userId, partId],
+          'INSERT INTO strikes (suite_id, user_id, part_id) VALUES ($1, $2, $3) ON CONFLICT (part_id) DO NOTHING',
+          [suiteId, userId, partId],
         );
         const { rows } = await db.query(
-          'SELECT count(*)::int AS count FROM strikes WHERE user_id = $1 AND cleared_at IS NULL',
-          [userId],
+          'SELECT count(*)::int AS count FROM strikes WHERE user_id = $1 AND suite_id = $2 AND cleared_at IS NULL',
+          [userId, suiteId],
         );
         const count = rows[0].count;
-        const banned = count >= STRIKES_TO_BAN;
-        if (banned) await db.query(`UPDATE users SET status = 'banned' WHERE id = $1`, [userId]);
+        const banned = count >= strikesToBan;
+        if (banned) {
+          await db.query(
+            `INSERT INTO suite_members (suite_id, user_id, status) VALUES ($1, $2, 'banned')
+             ON CONFLICT (suite_id, user_id) DO UPDATE SET status = 'banned'`,
+            [suiteId, userId],
+          );
+        }
         return { count, banned };
       });
     },
@@ -152,8 +171,13 @@ function createStore(pool) {
       await pool.query('UPDATE parts SET review_status = $2 WHERE id = $1', [partId, status]);
     },
 
-    async setUserStatus(userId, status) {
-      await pool.query('UPDATE users SET status = $2 WHERE id = $1', [userId, status]);
+    // A professional's standing at one suite. Never touches their standing anywhere else.
+    async setMemberStatus(suiteId, userId, status) {
+      await pool.query(
+        `INSERT INTO suite_members (suite_id, user_id, status) VALUES ($1, $2, $3)
+         ON CONFLICT (suite_id, user_id) DO UPDATE SET status = EXCLUDED.status`,
+        [suiteId, userId, status],
+      );
     },
 
     // ---------- Sign-in ----------

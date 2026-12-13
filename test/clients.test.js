@@ -33,10 +33,11 @@ const declined = () => { throw Object.assign(new Error('Your card was declined')
 
 test('overtime is $25, off session, and safe to retry', async () => {
   const stripe = fakeStripe(ok);
-  const result = await makeStripePayments(stripe).chargeOvertime({ customerId: 'cus_1', paymentMethodId: 'pm_1', partId: 'p1' });
+  const result = await makeStripePayments(stripe).chargeOvertime({ customerId: 'cus_1', paymentMethodId: 'pm_1', partId: 'p1', amountCents: 2500, destinationAccountId: 'acct_9' });
   assert.deepEqual(result, { id: 'pi_1', status: 'succeeded' });
   const { params, options } = stripe.calls[0];
   assert.equal(params.amount, 2500);
+  assert.deepEqual(params.transfer_data, { destination: 'acct_9' }); // paid out to the suite
   assert.equal(params.off_session, true);
   assert.equal(params.confirm, true);
   assert.equal(params.metadata.purpose, 'overtime');
@@ -44,10 +45,10 @@ test('overtime is $25, off session, and safe to retry', async () => {
 });
 
 test('a declined overtime card is a failed charge, but a network error is thrown so it is retried', async () => {
-  const declinedResult = await makeStripePayments(fakeStripe(declined)).chargeOvertime({ customerId: 'c', paymentMethodId: 'm', partId: 'p1' });
+  const declinedResult = await makeStripePayments(fakeStripe(declined)).chargeOvertime({ customerId: 'c', paymentMethodId: 'm', partId: 'p1', amountCents: 2500 });
   assert.deepEqual(declinedResult, { id: 'pi_declined', status: 'failed' });
   const boom = fakeStripe(() => { throw Object.assign(new Error('network'), { type: 'StripeConnectionError' }); });
-  await assert.rejects(() => makeStripePayments(boom).chargeOvertime({ customerId: 'c', paymentMethodId: 'm', partId: 'p1' }), /network/);
+  await assert.rejects(() => makeStripePayments(boom).chargeOvertime({ customerId: 'c', paymentMethodId: 'm', partId: 'p1', amountCents: 2500 }), /network/);
 });
 
 test('rental with the card on file charges it right away', async () => {
@@ -92,7 +93,7 @@ test('a cancellation refund sends the saved amount and is safe to retry', async 
   const stripe = fakeStripe(ok);
   const result = await makeStripePayments(stripe).refundRental({ paymentIntentId: 'pi_1', amountCents: 4000, partId: 'p1' });
   assert.deepEqual(result, { id: 're_1' });
-  assert.deepEqual(stripe.calls[0].refund, { payment_intent: 'pi_1', amount: 4000 });
+  assert.deepEqual(stripe.calls[0].refund, { payment_intent: 'pi_1', amount: 4000, reverse_transfer: true }); // comes back out of the suite's payout
   assert.equal(stripe.calls[0].options.idempotencyKey, 'cancel-p1');
 });
 
@@ -152,4 +153,89 @@ test('a card counts as saved only when it is attached to the same customer who p
 
   const noMethod = stripeWithCheckout({ intent: { customer: 'cus_1', payment_method: null } });
   assert.deepEqual(await makeStripePayments(noMethod).verifyCardSaved('pi_1'), { saved: false, reason: 'no_payment_method' });
+});
+
+// ---------- Marketplace: payouts to suite owners and the monthly subscription ----------
+
+function recorder(returns = {}) {
+  const calls = [];
+  const rec = (name) => async (...args) => { calls.push({ name, args }); return returns[name] || { id: `${name}_1`, url: `https://stripe.test/${name}` }; };
+  return {
+    calls,
+    accounts: { create: rec('accounts.create'), retrieve: rec('accounts.retrieve') },
+    accountLinks: { create: rec('accountLinks.create') },
+    checkout: { sessions: { create: rec('checkout.create') } },
+    billingPortal: { sessions: { create: rec('portal.create') } },
+    refunds: { create: rec('refunds.create') },
+  };
+}
+
+test('rent checkout is paid out to the suite owner when the suite has a connected account', async () => {
+  const stripe = recorder();
+  await makeStripePayments(stripe).createCheckoutSession({ amountCents: 8000, customerId: 'cus_1', partId: 'p1', description: 'x', successUrl: 's', cancelUrl: 'c', destinationAccountId: 'acct_77' });
+  const params = stripe.calls[0].args[0];
+  assert.deepEqual(params.payment_intent_data.transfer_data, { destination: 'acct_77' });
+  assert.equal(params.payment_intent_data.setup_future_usage, 'off_session'); // the card is still saved
+  assert.equal(params.payment_intent_data.application_fee_amount, undefined); // no per-booking cut: the platform earns from subscriptions
+});
+
+test('the platform\'s own suite keeps the money on the platform', async () => {
+  const stripe = recorder();
+  await makeStripePayments(stripe).createCheckoutSession({ amountCents: 8000, customerId: 'cus_1', partId: 'p1', description: 'x', successUrl: 's', cancelUrl: 'c' });
+  assert.equal(stripe.calls[0].args[0].payment_intent_data.transfer_data, undefined);
+});
+
+test('a suite gets one Express connected account and an onboarding link', async () => {
+  const stripe = recorder();
+  const pay = makeStripePayments(stripe);
+  const account = await pay.createConnectAccount({ suiteId: 's1', email: 'o@x.com', name: 'Studio 9' });
+  assert.equal(account.id, 'accounts.create_1');
+  const [params, options] = stripe.calls[0].args;
+  assert.equal(params.type, 'express');
+  assert.deepEqual(params.capabilities, { card_payments: { requested: true }, transfers: { requested: true } });
+  assert.equal(options.idempotencyKey, 'connect-s1');
+  await pay.createOnboardingLink({ accountId: 'acct_1', refreshUrl: 'r', returnUrl: 'u' });
+  assert.equal(stripe.calls[1].args[0].type, 'account_onboarding');
+});
+
+test('an owner can be paid only when Stripe has their details, payouts and transfers are all on', async () => {
+  const status = async (account) => makeStripePayments(recorder({ 'accounts.retrieve': account })).getAccountStatus('acct_1');
+  assert.equal((await status({ details_submitted: true, payouts_enabled: true, capabilities: { transfers: 'active' } })).payoutsEnabled, true);
+  assert.equal((await status({ details_submitted: false, payouts_enabled: true, capabilities: { transfers: 'active' } })).payoutsEnabled, false);
+  assert.equal((await status({ details_submitted: true, payouts_enabled: false, capabilities: { transfers: 'active' } })).payoutsEnabled, false);
+  assert.equal((await status({ details_submitted: true, payouts_enabled: true, capabilities: { transfers: 'pending' } })).payoutsEnabled, false);
+});
+
+test('the monthly subscription is a Stripe subscription tagged with the suite, with an optional trial', async () => {
+  const stripe = recorder();
+  const pay = makeStripePayments(stripe);
+  await pay.createSubscriptionCheckout({ suiteId: 's1', customerId: 'cus_9', amountCents: 4900, trialDays: 14, successUrl: 's', cancelUrl: 'c' });
+  const params = stripe.calls[0].args[0];
+  assert.equal(params.mode, 'subscription');
+  assert.equal(params.line_items[0].price_data.recurring.interval, 'month');
+  assert.equal(params.line_items[0].price_data.unit_amount, 4900);
+  assert.equal(params.subscription_data.metadata.suite_id, 's1');
+  assert.equal(params.subscription_data.trial_period_days, 14);
+
+  await pay.createSubscriptionCheckout({ suiteId: 's2', customerId: 'cus_9', priceId: 'price_abc', trialDays: 0, successUrl: 's', cancelUrl: 'c' });
+  const second = stripe.calls[1].args[0];
+  assert.deepEqual(second.line_items[0], { price: 'price_abc', quantity: 1 });
+  assert.equal(second.subscription_data.trial_period_days, undefined);
+});
+
+test('reversing an overtime charge also takes it back from the suite payout', async () => {
+  const stripe = recorder();
+  await makeStripePayments(stripe).refundOvertime({ paymentIntentId: 'pi_5', partId: 'p5' });
+  const [params, options] = stripe.calls[0].args;
+  assert.deepEqual(params, { payment_intent: 'pi_5', reverse_transfer: true });
+  assert.equal(options.idempotencyKey, 'reverse-p5');
+});
+
+test('a platform-owned suite has no payout to take back, so refunds leave reverse_transfer off', async () => {
+  const stripe = recorder();
+  const pay = makeStripePayments(stripe);
+  await pay.refundRental({ paymentIntentId: 'pi_1', amountCents: 500, partId: 'p1', reverseTransfer: false });
+  await pay.refundOvertime({ paymentIntentId: 'pi_2', partId: 'p2', reverseTransfer: false });
+  assert.deepEqual(stripe.calls[0].args[0], { payment_intent: 'pi_1', amount: 500 });
+  assert.deepEqual(stripe.calls[1].args[0], { payment_intent: 'pi_2' });
 });

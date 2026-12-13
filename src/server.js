@@ -1,7 +1,7 @@
 'use strict';
 
-// HTTP API for the booking page and the owner dashboard. Not yet run: it needs the
-// database, Stripe keys and a real authenticate() in src/auth.js. Start with: npm start
+// HTTP API for Side Chair: the marketplace of suites, booking and payment, and each suite
+// owner's dashboard. Start with: npm start
 
 const path = require('node:path');
 const express = require('express');
@@ -9,15 +9,27 @@ const { Pool } = require('pg');
 const Stripe = require('stripe');
 const twilio = require('twilio');
 const { createStore } = require('./store.pg');
-const { makeAuthenticate, requireOwner, makeSameOriginGuard } = require('./auth');
+const { makeAuthenticate, makeSameOriginGuard } = require('./auth');
 const login = require('./login');
 const profileRules = require('./profile');
 const rules = require('./rules');
+const suitesLib = require('./suites');
+const marketplace = require('./marketplace');
 const { makeStripePayments, makeTwilioSms } = require('./clients');
 
 const REQUIRED = ['DATABASE_URL', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'APP_URL', 'SESSION_SECRET', 'OWNER_PHONE', 'TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_FROM_NUMBER'];
 const missingSettings = REQUIRED.filter((name) => !process.env[name]);
 if (missingSettings.length) throw new Error(`Missing settings: ${missingSettings.join(', ')}`);
+
+// Optional settings. SUITE_PRICE_ID (a Stripe price) or SUITE_MONTHLY_CENTS sets the monthly fee a
+// suite owner pays Side Chair. With neither, owners are not charged and the admin must comp suites.
+const config = {
+  appUrl: process.env.APP_URL,
+  subscriptionPriceId: process.env.SUITE_PRICE_ID || null,
+  subscriptionCents: Number(process.env.SUITE_MONTHLY_CENTS) || 0,
+  trialDays: Number(process.env.SUITE_TRIAL_DAYS) || 0,
+};
+const WEBHOOK_SECRETS = [process.env.STRIPE_WEBHOOK_SECRET, process.env.STRIPE_CONNECT_WEBHOOK_SECRET].filter(Boolean);
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const store = createStore(pool);
@@ -39,11 +51,11 @@ async function markPartPaid(partId) {
     const { rows } = await db.query(
       `UPDATE parts SET payment_status = 'paid', hold_expires_at = NULL
         WHERE id = $1 AND payment_status = 'pending'
-        RETURNING ends_at`,
+        RETURNING ends_at, terms`,
       [partId],
     );
     if (!rows.length) return false;
-    for (const job of rules.reminderSchedule(rows[0].ends_at, new Date())) {
+    for (const job of rules.reminderSchedule(rows[0].ends_at, new Date(), rows[0].terms.graceMinutes)) {
       await db.query(
         'INSERT INTO reminder_jobs (part_id, kind, run_at) VALUES ($1, $2, $3) ON CONFLICT (part_id, kind) DO NOTHING',
         [partId, job.kind, job.runAt],
@@ -53,20 +65,29 @@ async function markPartPaid(partId) {
   });
 }
 
-const SALON_ADDRESS = '605 Lake Ave, Suite 14, Lake Worth Beach, FL 33460';
-
 // A text saying the booking is confirmed. A failed text never undoes a paid booking.
 async function sendConfirmationText(partId) {
   try {
     const { rows: [row] } = await pool.query(
-      `SELECT p.starts_at, p.ends_at, u.phone, u.sms_consent_at,
+      `SELECT p.starts_at, p.ends_at, p.terms, u.phone, u.sms_consent_at,
+              su.name, su.address_line, su.city, su.state, su.zip, su.timezone,
               (SELECT array_agg(pc.chair ORDER BY pc.chair) FROM part_chairs pc WHERE pc.part_id = p.id) AS chairs
          FROM parts p JOIN reservations r ON r.id = p.reservation_id JOIN users u ON u.id = r.user_id
+         JOIN suites su ON su.id = r.suite_id
         WHERE p.id = $1`,
       [partId],
     );
     if (!row || !row.sms_consent_at || !row.chairs) return;
-    await sms.send(row.phone, rules.confirmationText({ startsAt: row.starts_at, endsAt: row.ends_at, chairs: row.chairs, address: SALON_ADDRESS }));
+    await sms.send(row.phone, rules.confirmationText({
+      startsAt: row.starts_at,
+      endsAt: row.ends_at,
+      chairs: row.chairs,
+      address: `${row.address_line}, ${row.city}, ${row.state} ${row.zip}`,
+      tz: row.timezone,
+      suiteName: row.name,
+      overtimeCents: row.terms.overtimeCents,
+      graceMinutes: row.terms.graceMinutes,
+    }));
   } catch (err) {
     console.error('Could not text the confirmation', partId, err);
   }
@@ -75,10 +96,15 @@ async function sendConfirmationText(partId) {
 // Stripe needs the raw request body to check its signature, so this route comes before
 // express.json() and before sign-in.
 app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), wrap(async (req, res) => {
-  let event;
-  try {
-    event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], process.env.STRIPE_WEBHOOK_SECRET);
-  } catch (err) {
+  // Stripe signs platform events and connected-account events with two different secrets.
+  let event = null;
+  for (const secret of WEBHOOK_SECRETS) {
+    try {
+      event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], secret);
+      break;
+    } catch (err) { /* try the next secret */ }
+  }
+  if (!event) {
     res.status(400).send('Bad signature');
     return;
   }
@@ -96,7 +122,10 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), wrap(
         const { rows: [part] } = await pool.query('SELECT card_saved FROM parts WHERE id = $1', [meta.part_id]);
         if (!part) {
           // The hold ran out and the chairs were released before the money arrived.
-          await stripe.refunds.create({ payment_intent: intent.id }, { idempotencyKey: `late-pay-${intent.id}` });
+          await stripe.refunds.create(
+            { payment_intent: intent.id, ...(intent.transfer_data && intent.transfer_data.destination ? { reverse_transfer: true } : {}) },
+            { idempotencyKey: `late-pay-${intent.id}` },
+          );
         } else {
           // Tell the professional they are booked. Only the first time Stripe reports the payment.
           if (newlyPaid) await sendConfirmationText(meta.part_id);
@@ -125,6 +154,24 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), wrap(
     case 'charge.dispute.created':
       console.warn('Dispute opened on charge', event.data.object.id); // TODO: alert the owner
       break;
+    // A suite owner finished (or changed) their Stripe onboarding: can they be paid yet?
+    case 'account.updated': {
+      const account = event.data.object;
+      const ready = Boolean(account.details_submitted && account.payouts_enabled && account.capabilities && account.capabilities.transfers === 'active');
+      await pool.query('UPDATE suites SET payouts_enabled = $2 WHERE stripe_account_id = $1', [account.id, ready]);
+      break;
+    }
+    // The monthly Side Chair subscription: started, renewed, past due, or cancelled.
+    case 'customer.subscription.created':
+    case 'customer.subscription.updated':
+    case 'customer.subscription.deleted': {
+      const sub = event.data.object;
+      const suiteId = sub.metadata && sub.metadata.suite_id;
+      if (isUuid(suiteId)) {
+        await pool.query('UPDATE suites SET subscription_id = $2, subscription_status = $3 WHERE id = $1', [suiteId, sub.id, sub.status]);
+      }
+      break;
+    }
     default:
       break;
   }
@@ -163,14 +210,26 @@ app.post('/api/auth/logout', wrap(async (req, res) => {
   res.json({ signedOut: true });
 }));
 
+const deps = { pool, store, payments, wrap, isUuid, config, express, ensureCustomer: (userId) => ensureCustomer(userId) };
+marketplace.registerPublicRoutes(app, deps);
+
 app.use('/api', authenticate);
 
 // Who am I, and what is still missing before I can book.
 app.get('/api/me', wrap(async (req, res) => {
   const me = await store.getProfile(req.user.id);
   if (!me) { res.status(404).json({ error: 'Account not found.' }); return; }
-  const { rows: [strike] } = await pool.query('SELECT count(*)::int AS count FROM strikes WHERE user_id = $1 AND cleared_at IS NULL', [req.user.id]);
-  res.json({ ...me, strikes: strike.count, missingDocs: profileRules.missingDocs(me, me.docKinds) });
+  // Standing at each suite they have booked (strikes are counted per suite), and the suites they own.
+  const { rows: standing } = await pool.query(
+    `SELECT s.id, s.name, COALESCE(m.status, 'active') AS status,
+            (SELECT count(*) FROM strikes st WHERE st.user_id = $1 AND st.suite_id = s.id AND st.cleared_at IS NULL)::int AS strikes
+       FROM suites s LEFT JOIN suite_members m ON m.suite_id = s.id AND m.user_id = $1
+      WHERE s.id IN (SELECT suite_id FROM reservations WHERE user_id = $1)
+      ORDER BY s.name`,
+    [req.user.id],
+  );
+  const { rows: owned } = await pool.query('SELECT id, name, status FROM suites WHERE owner_id = $1 ORDER BY created_at', [req.user.id]);
+  res.json({ ...me, isAdmin: me.isOwner, standing, ownedSuites: owned });
 }));
 
 app.put('/api/me/profile', wrap(async (req, res) => {
@@ -196,11 +255,18 @@ app.put('/api/me/documents/:kind', express.raw({ type: () => true, limit: profil
   res.status(201).json({ saved: true, filename });
 }));
 
-// Only the owner, or the person who uploaded it, can open a document.
+// Only the person who uploaded it, the owner of a suite they booked at, or the platform admin can open a document.
 app.get('/api/documents/:userId/:kind', wrap(async (req, res) => {
   const { userId, kind } = req.params;
   if (!isUuid(userId) || !profileRules.DOC_KINDS.includes(kind)) { res.status(404).json({ error: 'Not found.' }); return; }
-  if (!req.user.isOwner && req.user.id !== userId) { res.status(403).json({ error: 'Not allowed.' }); return; }
+  if (!req.user.isOwner && req.user.id !== userId) {
+    // A suite owner may open the documents of professionals who have booked at their suite.
+    const { rowCount } = await pool.query(
+      `SELECT 1 FROM reservations r JOIN suites s ON s.id = r.suite_id WHERE r.user_id = $1 AND s.owner_id = $2 LIMIT 1`,
+      [userId, req.user.id],
+    );
+    if (!rowCount) { res.status(403).json({ error: 'Not allowed.' }); return; }
+  }
   const doc = await store.getDocument(userId, kind);
   if (!doc) { res.status(404).json({ error: 'Not found.' }); return; }
   res.setHeader('Content-Type', doc.contentType);
@@ -246,9 +312,10 @@ app.post('/api/setup-intent', wrap(async (req, res) => {
   res.json({ clientSecret: intent.client_secret });
 }));
 
-// Which chairs are taken between two dates (at most 62 days). Shows times only, never names, and
-// marks the caller's own bookings. An unpaid hold counts as taken until it runs out.
-app.get('/api/availability', wrap(async (req, res) => {
+// Which chairs are taken at one suite between two dates (at most 62 days). Shows times only, never
+// names, and marks the caller's own bookings. An unpaid hold counts as taken until it runs out.
+app.get('/api/suites/:suiteId/availability', wrap(async (req, res) => {
+  if (!isUuid(req.params.suiteId)) { res.status(404).json({ error: 'Not found.' }); return; }
   const from = String(req.query.from || '');
   const to = String(req.query.to || from);
   const isDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value);
@@ -256,24 +323,31 @@ app.get('/api/availability', wrap(async (req, res) => {
     res.status(400).json({ error: 'Ask for a range of 62 days or less.' });
     return;
   }
+  const suite = await marketplace.loadSuite(pool, req.params.suiteId);
+  if (!suite || (!suitesLib.isBookable(suite) && suite.ownerId !== req.user.id && !req.user.isOwner)) {
+    res.status(404).json({ error: 'That suite is not available.' });
+    return;
+  }
   const { rows } = await pool.query(
-    `SELECT pc.chair, p.starts_at, p.ends_at, (r.user_id = $3) AS mine
+    `SELECT pc.chair, p.starts_at, p.ends_at, (r.user_id = $4) AS mine
        FROM part_chairs pc
        JOIN parts p ON p.id = pc.part_id
        JOIN reservations r ON r.id = p.reservation_id
-      WHERE r.service_date BETWEEN $1 AND $2
+      WHERE pc.suite_id = $1 AND r.service_date BETWEEN $2 AND $3
         AND NOT (p.payment_status = 'pending' AND p.hold_expires_at <= now())
       ORDER BY pc.chair, p.starts_at`,
-    [from, to, req.user.id],
+    [suite.id, from, to, req.user.id],
   );
   res.json({ booked: rows.map((row) => ({ chair: row.chair, startsAt: row.starts_at, endsAt: row.ends_at, mine: row.mine })) });
 }));
 
 app.get('/api/reservations/mine', wrap(async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT p.id, to_char(r.service_date, 'YYYY-MM-DD') AS service_date, p.kind, p.chair_count, p.starts_at, p.ends_at, p.price_cents, p.checkout_at, p.review_status, p.payment_status, p.refund_cents, p.hold_expires_at,
+    `SELECT p.id, to_char(r.service_date, 'YYYY-MM-DD') AS service_date, p.kind, p.chair_count, p.starts_at, p.ends_at, p.price_cents, p.checkout_at, p.review_status, p.payment_status, p.refund_cents, p.hold_expires_at, p.terms,
+            su.id AS suite_id, su.name AS suite_name, su.timezone, su.contact_email,
+            CASE WHEN p.payment_status = 'paid' THEN su.address_line || ', ' || su.city || ', ' || su.state || ' ' || su.zip END AS address,
             (SELECT array_agg(pc.chair ORDER BY pc.chair) FROM part_chairs pc WHERE pc.part_id = p.id) AS chairs
-       FROM parts p JOIN reservations r ON r.id = p.reservation_id
+       FROM parts p JOIN reservations r ON r.id = p.reservation_id JOIN suites su ON su.id = r.suite_id
       WHERE r.user_id = $1 AND p.ends_at > now() - interval '12 hours'
         AND NOT (p.payment_status = 'pending' AND p.hold_expires_at <= now())
         AND p.payment_status <> 'refunded'
@@ -283,67 +357,77 @@ app.get('/api/reservations/mine', wrap(async (req, res) => {
   res.json({ parts: rows });
 }));
 
-// Book a shift or block and pay for it. payWith is 'saved' (the card on file, the default) or
-// 'new' (the page collects a different card with Stripe's card fields; saveNewCard makes it the
-// card on file). The chairs are held while payment finishes. Adding another shift to the same
-// day is the same call.
+// Book a shift or block at one suite and pay for it. Money goes to Side Chair's Stripe and is sent on
+// to the suite owner. The chairs are held while payment finishes. Adding another shift on the same
+// day at the same suite is the same call. payWith is 'saved' (the card on file, the default) or 'new'
+// (Stripe's checkout page, which always saves the card for overtime).
 app.post('/api/reservations', wrap(async (req, res) => {
-  const { date, kind, slot, chairs } = req.body || {};
-  const chairList = Array.isArray(chairs) ? [...new Set(chairs.map(Number))].sort() : [];
-  if (!chairList.length || chairList.some((chair) => chair !== 1 && chair !== 2)) {
-    res.status(400).json({ error: 'Pick chair 1, chair 2 or both.' });
+  const { suiteId, date, kind, slot, chairs } = req.body || {};
+  if (!isUuid(suiteId)) { res.status(400).json({ error: 'Pick a suite first.' }); return; }
+  const suite = await marketplace.loadSuite(pool, suiteId);
+  if (!suite || !suitesLib.isBookable(suite)) { res.status(404).json({ error: 'That suite is not taking bookings right now.' }); return; }
+  // Rent must reach the owner. A suite with no Stripe account is only allowed for the platform's own suite.
+  if (!suite.stripeAccountId && !suite.ownerIsAdmin) { res.status(409).json({ error: 'That suite cannot take payments yet.' }); return; }
+
+  const chairList = Array.isArray(chairs) ? [...new Set(chairs.map(Number))].sort((a, b) => a - b) : [];
+  if (!chairList.length || chairList.some((chair) => !Number.isInteger(chair) || chair < 1 || chair > suite.chairCount)) {
+    res.status(400).json({ error: `Pick chairs between 1 and ${suite.chairCount}.` });
     return;
   }
   let times;
   let price;
   try {
-    times = rules.slotTimes(date, kind, Number(slot));
-    price = rules.priceCents(kind, chairList.length);
+    times = rules.slotTimes(date, kind, Number(slot), suite.timezone, suite.slots);
+    price = suitesLib.priceFor(suite, kind, chairList.length);
+    if (price === null) throw new Error('not offered');
   } catch (err) {
-    res.status(400).json({ error: 'That rental is not available.' });
+    res.status(400).json({ error: 'That rental is not available at this suite.' });
     return;
   }
   if (times.endsAt <= new Date()) { res.status(400).json({ error: 'That time has already passed.' }); return; }
+  if (times.startsAt.getTime() - Date.now() > 365 * 86400000) { res.status(400).json({ error: 'You can book up to a year ahead.' }); return; }
 
   const { rows: [user] } = await pool.query(
-    'SELECT status, stripe_customer_id, payment_method_id, terms_accepted_at FROM users WHERE id = $1',
-    [req.user.id],
+    `SELECT u.status, u.stripe_customer_id, u.payment_method_id, u.terms_accepted_at, COALESCE(m.status, 'active') AS suite_status
+       FROM users u LEFT JOIN suite_members m ON m.suite_id = $2 AND m.user_id = u.id
+      WHERE u.id = $1`,
+    [req.user.id, suite.id],
   );
   if (!user || user.status !== 'active') { res.status(403).json({ error: 'Your account cannot book right now.' }); return; }
+  if (user.suite_status !== 'active') { res.status(403).json({ error: `You cannot book at ${suite.name} right now. Email ${suite.contactEmail} for help.` }); return; }
   if (!user.terms_accepted_at) { res.status(403).json({ error: 'Accept the terms first.' }); return; }
-  // Proof of insurance (and the license, unless braiding only) comes before payment.
+  // Proof of insurance and license come before payment, as far as THIS suite asks for them.
   const me = await store.getProfile(req.user.id);
-  const missing = profileRules.missingDocs(me, me.docKinds);
+  const missing = profileRules.missingDocs(me, me.docKinds, { requireInsurance: suite.requireInsurance, requireLicense: suite.requireLicense });
   if (missing.length) {
-    res.status(403).json({ error: 'Upload your proof of insurance and cosmetology license before booking.', missing });
+    res.status(403).json({ error: `Upload your ${missing.map((k) => (k === 'license' ? 'cosmetology license' : 'proof of insurance')).join(' and ')} before booking.`, missing });
     return;
   }
-  // First booking, or choosing a different card: Stripe's checkout page, which always saves the
-  // card (overtime is charged to it). Returning professionals can pay with the card on file.
   const { payWith = 'saved' } = req.body || {};
   if (payWith !== 'saved' && payWith !== 'new') { res.status(400).json({ error: 'Pay with the saved card or a new card.' }); return; }
   const useSaved = payWith === 'saved' && Boolean(user.payment_method_id) && Boolean(user.stripe_customer_id);
   const customerId = user.stripe_customer_id || await ensureCustomer(req.user.id);
+  const terms = suitesLib.termsFor(suite);
 
   let part;
   try {
     part = await store.tx(async (db) => {
       const { rows: [reservation] } = await db.query(
-        `INSERT INTO reservations (user_id, service_date) VALUES ($1, $2)
-         ON CONFLICT (user_id, service_date) DO UPDATE SET user_id = EXCLUDED.user_id
+        `INSERT INTO reservations (user_id, suite_id, service_date) VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, suite_id, service_date) DO UPDATE SET user_id = EXCLUDED.user_id
          RETURNING id`,
-        [req.user.id, date],
+        [req.user.id, suite.id, date],
       );
       const { rows: [created] } = await db.query(
-        `INSERT INTO parts (reservation_id, kind, chair_count, starts_at, ends_at, price_cents, hold_expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(mins => $7)) RETURNING id`,
-        [reservation.id, kind, chairList.length, times.startsAt, times.endsAt, price, rules.HOLD_MINUTES],
+        `INSERT INTO parts (reservation_id, kind, chair_count, starts_at, ends_at, price_cents, terms, hold_expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, now() + make_interval(mins => $8)) RETURNING id`,
+        [reservation.id, kind, chairList.length, times.startsAt, times.endsAt, price, JSON.stringify(terms), rules.HOLD_MINUTES],
       );
       for (const chair of chairList) {
         await db.query(
-          `INSERT INTO part_chairs (part_id, chair, during)
-           VALUES ($1, $2, tstzrange($3::timestamptz, $4::timestamptz, '[)'))`,
-          [created.id, chair, times.startsAt, times.endsAt],
+          `INSERT INTO part_chairs (part_id, suite_id, chair, during)
+           VALUES ($1, $2, $3, tstzrange($4::timestamptz, $5::timestamptz, '[)'))`,
+          [created.id, suite.id, chair, times.startsAt, times.endsAt],
         );
       }
       return created;
@@ -357,6 +441,7 @@ app.post('/api/reservations', wrap(async (req, res) => {
   }
 
   const release = () => pool.query(`DELETE FROM parts WHERE id = $1 AND payment_status = 'pending'`, [part.id]);
+  const destinationAccountId = suite.stripeAccountId || null;
 
   if (!useSaved) {
     let session;
@@ -365,9 +450,10 @@ app.post('/api/reservations', wrap(async (req, res) => {
         amountCents: price,
         customerId,
         partId: part.id,
-        description: `Side Chair chair rental, ${date}`,
+        description: `${suite.name} chair rental, ${date}`,
         successUrl: `${process.env.APP_URL}/?paid=${part.id}`,
         cancelUrl: `${process.env.APP_URL}/?cancelled=${part.id}`,
+        destinationAccountId,
       });
     } catch (err) {
       await release();
@@ -375,25 +461,13 @@ app.post('/api/reservations', wrap(async (req, res) => {
     }
     await pool.query('UPDATE parts SET checkout_session_id = $2 WHERE id = $1', [part.id, session.id]);
     // Not paid yet. The page sends the professional to checkoutUrl; the webhook confirms payment.
-    res.status(201).json({
-      partId: part.id,
-      status: 'checkout_required',
-      checkoutUrl: session.url,
-      holdMinutes: rules.HOLD_MINUTES,
-      priceCents: price,
-    });
+    res.status(201).json({ partId: part.id, status: 'checkout_required', checkoutUrl: session.url, holdMinutes: rules.HOLD_MINUTES, priceCents: price });
     return;
   }
 
   let intent;
   try {
-    intent = await payments.createRentalIntent({
-      amountCents: price,
-      customerId,
-      partId: part.id,
-      paymentMethodId: user.payment_method_id,
-      saveCard: false,
-    });
+    intent = await payments.createRentalIntent({ amountCents: price, customerId, partId: part.id, paymentMethodId: user.payment_method_id, saveCard: false, destinationAccountId });
   } catch (err) {
     await release();
     throw err;
@@ -411,13 +485,7 @@ app.post('/api/reservations', wrap(async (req, res) => {
     return;
   }
   // A different card, or a bank asking for extra verification: the page finishes it with Stripe.
-  res.status(201).json({
-    partId: part.id,
-    status: 'payment_required',
-    clientSecret: intent.clientSecret,
-    holdMinutes: rules.HOLD_MINUTES,
-    priceCents: price,
-  });
+  res.status(201).json({ partId: part.id, status: 'payment_required', clientSecret: intent.clientSecret, holdMinutes: rules.HOLD_MINUTES, priceCents: price });
 }));
 
 // Done and cleaned up. The server stamps the time, so a phone clock can never change it.
@@ -436,33 +504,38 @@ app.post('/api/parts/:id/checkout', wrap(async (req, res) => {
   res.json({ checkoutAt: rows[0].checkout_at });
 }));
 
-// Cancel a booking. At least 24 hours ahead: full refund. Inside 24 hours: 50%. A shift that has
-// started cannot be cancelled. The refund amount is decided once and saved, so a retry after a
-// failed refund pays out exactly the same amount.
-async function cancelPart(req, res, userId, ownerId) {
+// Cancel a booking under the terms it was booked with (each suite sets its own: by default a full
+// refund 24+ hours ahead and 50% inside 24 hours). A shift that has started cannot be cancelled. The
+// refund amount is decided once and saved, so a retry after a failed refund pays out exactly the
+// same amount. The refund also comes back out of the suite owner's payout.
+//   userId:    the professional cancelling their own booking
+//   managerId: a suite owner (or the admin) cancelling for someone, limited to suiteId
+async function cancelPart(req, res, { userId = null, managerId = null, suiteId = null }) {
   if (!isUuid(req.params.id)) { res.status(404).json({ error: 'Not found.' }); return; }
 
   const decision = await store.tx(async (db) => {
     const { rows: [part] } = await db.query(
-      `SELECT p.id, p.starts_at, p.price_cents, p.payment_status, p.payment_intent_id, p.checkout_session_id, p.refund_cents, p.checkout_at
-         FROM parts p JOIN reservations r ON r.id = p.reservation_id
-        WHERE p.id = $1 AND ($2::uuid IS NULL OR r.user_id = $2)
+      `SELECT p.id, p.starts_at, p.price_cents, p.payment_status, p.payment_intent_id, p.checkout_session_id, p.refund_cents, p.checkout_at, p.terms,
+              su.stripe_account_id
+         FROM parts p JOIN reservations r ON r.id = p.reservation_id JOIN suites su ON su.id = r.suite_id
+        WHERE p.id = $1 AND ($2::uuid IS NULL OR r.user_id = $2) AND ($3::uuid IS NULL OR r.suite_id = $3)
         FOR UPDATE OF p`,
-      [req.params.id, userId],
+      [req.params.id, userId, suiteId],
     );
     if (!part) return { http: 404, error: 'Not found.' };
     if (part.payment_status === 'refunded') return { http: 409, error: 'That booking is already cancelled.' };
+    const reverseTransfer = Boolean(part.stripe_account_id);
 
     if (part.payment_status === 'pending') { // never paid: just release the hold
       await db.query('DELETE FROM parts WHERE id = $1', [part.id]);
       return { done: true, intentToCancel: part.payment_intent_id, sessionToExpire: part.checkout_session_id };
     }
     if (part.payment_status === 'refund_pending') { // an earlier attempt decided the amount
-      return { paymentIntentId: part.payment_intent_id, refundCents: part.refund_cents };
+      return { paymentIntentId: part.payment_intent_id, refundCents: part.refund_cents, reverseTransfer };
     }
     if (part.checkout_at) return { http: 409, error: 'That shift has already started, so it cannot be cancelled.' };
 
-    const refund = rules.cancellationRefund({ startsAt: part.starts_at, priceCents: part.price_cents });
+    const refund = rules.cancellationRefund({ startsAt: part.starts_at, priceCents: part.price_cents }, new Date(), part.terms);
     if (!refund.allowed) return { http: 409, error: 'That shift has already started, so it cannot be cancelled.' };
 
     await db.query(
@@ -471,7 +544,7 @@ async function cancelPart(req, res, userId, ownerId) {
     );
     await db.query('DELETE FROM part_chairs WHERE part_id = $1', [part.id]); // frees the chairs
     await db.query(`UPDATE reminder_jobs SET status = 'cancelled' WHERE part_id = $1 AND status = 'pending'`, [part.id]);
-    return { paymentIntentId: part.payment_intent_id, refundCents: refund.refundCents, percent: refund.percent };
+    return { paymentIntentId: part.payment_intent_id, refundCents: refund.refundCents, percent: refund.percent, reverseTransfer };
   });
 
   if (decision.error) { res.status(decision.http).json({ error: decision.error }); return; }
@@ -484,125 +557,30 @@ async function cancelPart(req, res, userId, ownerId) {
     return;
   }
   try {
-    await payments.refundRental({ paymentIntentId: decision.paymentIntentId, amountCents: decision.refundCents, partId: req.params.id });
+    await payments.refundRental({ paymentIntentId: decision.paymentIntentId, amountCents: decision.refundCents, partId: req.params.id, reverseTransfer: decision.reverseTransfer });
   } catch (err) {
     console.error('Refund failed', err);
-    res.status(502).json({ error: 'Your booking is cancelled, but the refund did not go through yet. Try again in a minute.' });
+    res.status(502).json({ error: 'The booking is cancelled, but the refund did not go through yet. Try again in a minute.' });
     return;
   }
   await pool.query(`UPDATE parts SET payment_status = 'refunded' WHERE id = $1`, [req.params.id]);
-  if (ownerId) {
-    await pool.query(`INSERT INTO owner_actions (owner_id, action, target) VALUES ($1, 'cancel_booking', $2)`, [ownerId, req.params.id]);
+  if (managerId) {
+    await pool.query(`INSERT INTO owner_actions (owner_id, suite_id, action, target) VALUES ($1, $2, 'cancel_booking', $3)`, [managerId, suiteId, req.params.id]);
   }
   res.json({ cancelled: true, refundCents: decision.refundCents, percent: decision.percent });
 }
 
 // The professional cancels their own booking.
-app.post('/api/parts/:id/cancel', wrap((req, res) => cancelPart(req, res, req.user.id, null)));
+app.post('/api/parts/:id/cancel', wrap((req, res) => cancelPart(req, res, { userId: req.user.id })));
 
-// Only for a professional who cannot cancel for themselves (they email the owner first).
-// Same refund rule as when the professional cancels: 24+ hours ahead is full, inside 24 hours is 50%.
-app.post('/api/owner/parts/:id/cancel', requireOwner, wrap((req, res) => cancelPart(req, res, null, req.user.id)));
-
-// ---------- Owner controls ----------
-
-app.get('/api/owner/users', requireOwner, wrap(async (req, res) => {
-  const { rows } = await pool.query(
-    `SELECT u.id, u.name, u.phone, u.status,
-            (SELECT count(*) FROM strikes s WHERE s.user_id = u.id AND s.cleared_at IS NULL)::int AS strikes
-       FROM users u ORDER BY u.name`,
-  );
-  res.json({ users: rows });
-}));
-
-// Everything the owner needs at a glance: each professional's documents and strikes, upcoming paid
-// bookings, and a flag on any booking that is paid but not safe: a missing document, or a card
-// that did not save (so overtime could not be charged).
-app.get('/api/owner/overview', requireOwner, wrap(async (req, res) => {
-  const { rows: users } = await pool.query(
-    `SELECT u.id, u.name, u.email, u.phone, u.status, u.braiding_only,
-            COALESCE((SELECT array_agg(kind) FROM documents d WHERE d.user_id = u.id), '{}') AS doc_kinds,
-            (SELECT count(*) FROM strikes s WHERE s.user_id = u.id AND s.cleared_at IS NULL)::int AS strikes
-       FROM users u WHERE NOT u.is_owner ORDER BY u.name`,
-  );
-  const { rows: bookings } = await pool.query(
-    `SELECT p.id, r.user_id, r.service_date, p.kind, p.chair_count, p.starts_at, p.ends_at, p.price_cents,
-            p.payment_status, p.card_saved, p.review_status, p.checkout_at
-       FROM parts p JOIN reservations r ON r.id = p.reservation_id
-      WHERE p.payment_status = 'paid' AND p.ends_at > now() - interval '3 days'
-      ORDER BY p.starts_at`,
-  );
-  const byId = new Map(users.map((u) => [u.id, u]));
-  const flagged = bookings.map((b) => {
-    const u = byId.get(b.user_id);
-    const docsMissing = u ? profileRules.missingDocs({ braidingOnly: u.braiding_only }, u.doc_kinds) : ['insurance'];
-    const reasons = [];
-    if (docsMissing.length) reasons.push(`missing ${docsMissing.join(' and ')}`);
-    if (b.card_saved !== true) reasons.push('card not saved, overtime cannot be charged');
-    return { ...b, name: u && u.name, reasons };
-  });
-  const { rows: charges } = await pool.query(
-    `SELECT c.part_id, c.status, c.amount_cents, c.created_at, u.name
-       FROM charges c JOIN users u ON u.id = c.user_id
-      ORDER BY c.created_at DESC LIMIT 50`,
-  );
-  res.json({
-    charges,
-    users: users.map((u) => ({ id: u.id, name: u.name, email: u.email, phone: u.phone, status: u.status, braidingOnly: u.braiding_only, docKinds: u.doc_kinds, strikes: u.strikes })),
-    bookings: flagged,
-    needsAttention: flagged.filter((b) => b.reasons.length && new Date(b.ends_at) > new Date()),
-  });
-}));
-
-// Change a professional's status by hand: active, banned or payment_due.
-// resetStrikes: true also clears their strikes. Every change is written to owner_actions.
-app.put('/api/owner/users/:id/status', requireOwner, wrap(async (req, res) => {
-  const { status, resetStrikes } = req.body || {};
-  if (!['active', 'banned', 'payment_due'].includes(status)) {
-    res.status(400).json({ error: 'Status must be active, banned or payment_due.' });
-    return;
-  }
-  if (!isUuid(req.params.id)) { res.status(404).json({ error: 'Not found.' }); return; }
-  const found = await pool.query('SELECT 1 FROM users WHERE id = $1', [req.params.id]);
-  if (!found.rowCount) { res.status(404).json({ error: 'Not found.' }); return; }
-
-  await store.tx(async (db) => {
-    await db.query('UPDATE users SET status = $2 WHERE id = $1', [req.params.id, status]);
-    if (resetStrikes) await db.query('UPDATE strikes SET cleared_at = now() WHERE user_id = $1 AND cleared_at IS NULL', [req.params.id]);
-    await db.query(
-      `INSERT INTO owner_actions (owner_id, action, target) VALUES ($1, 'set_status', $2)`,
-      [req.user.id, `${req.params.id}:${status}${resetStrikes ? ':reset_strikes' : ''}`],
-    );
-  });
-  res.json({ status });
-}));
-
-// Reverse an overtime charge: refund the card, clear the strike, and lift a ban or hold
-// that came from it.
-app.post('/api/owner/parts/:id/reverse', requireOwner, wrap(async (req, res) => {
-  if (!isUuid(req.params.id)) { res.status(404).json({ error: 'Not found.' }); return; }
-  const partId = req.params.id;
-  const { rows: [charge] } = await pool.query('SELECT user_id, status, stripe_payment_intent_id FROM charges WHERE part_id = $1', [partId]);
-  const { rows: [strike] } = await pool.query('SELECT user_id FROM strikes WHERE part_id = $1', [partId]);
-  const userId = (charge && charge.user_id) || (strike && strike.user_id);
-  if (!userId) { res.status(404).json({ error: 'No overtime on record for that shift.' }); return; }
-
-  if (charge && charge.status === 'succeeded' && charge.stripe_payment_intent_id) {
-    await stripe.refunds.create({ payment_intent: charge.stripe_payment_intent_id }, { idempotencyKey: `reverse-${partId}` });
-  }
-  await store.tx(async (db) => {
-    await db.query(`UPDATE charges SET status = CASE WHEN status = 'succeeded' THEN 'refunded' ELSE status END WHERE part_id = $1`, [partId]);
-    await db.query('UPDATE strikes SET cleared_at = now() WHERE part_id = $1 AND cleared_at IS NULL', [partId]);
-    await db.query(`UPDATE parts SET review_status = 'reversed' WHERE id = $1`, [partId]);
-    await db.query(
-      `UPDATE users SET status = 'active'
-        WHERE id = $1 AND status IN ('banned', 'payment_due')
-          AND (SELECT count(*) FROM strikes WHERE user_id = $1 AND cleared_at IS NULL) < $2`,
-      [userId, rules.STRIKES_TO_BAN],
-    );
-    await db.query(`INSERT INTO owner_actions (owner_id, action, target) VALUES ($1, 'reverse_overtime', $2)`, [req.user.id, partId]);
-  });
-  res.json({ reversed: true });
+// A suite owner cancels for a professional who cannot (they email the owner first). Same refund
+// terms as when the professional cancels. Only bookings at this owner's suite.
+marketplace.registerPrivateRoutes(app, deps);
+app.post('/api/suites/:suiteId/parts/:id/cancel', wrap(async (req, res) => {
+  if (!isUuid(req.params.suiteId)) { res.status(404).json({ error: 'Not found.' }); return; }
+  const suite = await marketplace.loadSuite(pool, req.params.suiteId);
+  if (!suite || (suite.ownerId !== req.user.id && !req.user.isOwner)) { res.status(404).json({ error: 'Not found.' }); return; }
+  await cancelPart(req, res, { managerId: req.user.id, suiteId: suite.id });
 }));
 
 app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
